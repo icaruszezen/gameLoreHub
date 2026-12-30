@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.assets import AssetItemResponse, normalize_tags
-from app.schemas.entities import UUID_LOWER_RE, AssetRole, VlmStatus
+from app.schemas.documents import ChunkEmbeddingStatus
+from app.schemas.entities import (
+    UUID_LOWER_RE,
+    AssetRole,
+    EntityBoundAssetItem,
+    EntityListItemResponse,
+    EntityRelationDetailItem,
+    EntityType,
+    VlmStatus,
+)
 from app.schemas.games import IndexStatus
 
 SearchMode = Literal["all", "lore", "entities", "assets"]
@@ -19,6 +28,20 @@ DocumentCategory = Literal[
     "wiki",
     "other",
 ]
+EntityMatchSource = Literal[
+    "name",
+    "alias",
+    "faction",
+    "visual_anchor",
+    "summary",
+    "personality_speech",
+    "extra",
+    "relation",
+    "lore_link",
+    "asset_link",
+    "filter_focus",
+]
+AssetMatchMode = Literal["vector", "lexical"]
 
 
 class SearchRequest(BaseModel):
@@ -32,6 +55,7 @@ class SearchRequest(BaseModel):
     category: DocumentCategory | None = None
     documentId: str | None = Field(default=None, max_length=64)
     entityId: str | None = Field(default=None, max_length=64)
+    entityType: EntityType | None = None
     assetRole: AssetRole | None = None
     tags: list[str] = Field(default_factory=list)
     vlmStatus: VlmStatus | None = None
@@ -89,6 +113,8 @@ class LoreSearchHitResponse(BaseModel):
     tokenEstimate: int
     linkedEntityIds: list[str] = Field(default_factory=list)
     isManualEdited: bool = False
+    embeddingStatus: ChunkEmbeddingStatus = "pending"
+    updatedAt: str = ""
     score: float
     rrfScore: float
     rerankScore: float | None = None
@@ -100,12 +126,25 @@ class LoreSearchHitResponse(BaseModel):
     matchedTerms: list[str] = Field(default_factory=list)
 
 
+class EntitySearchHitResponse(BaseModel):
+    """Single entity card hit with relation summary, bound asset thumbnails, and match signals."""
+
+    entity: EntityListItemResponse
+    score: float
+    matchSources: list[EntityMatchSource] = Field(default_factory=list)
+    matchedTerms: list[str] = Field(default_factory=list)
+    relations: list[EntityRelationDetailItem] = Field(default_factory=list)
+    assets: list[EntityBoundAssetItem] = Field(default_factory=list)
+
+
 class AssetSearchHitResponse(BaseModel):
-    """Single semantic image search hit with cosine similarity score."""
+    """Single image search hit from semantic vector search or non-silent lexical fallback."""
 
     asset: AssetItemResponse
     score: float
     distance: float
+    matchMode: AssetMatchMode = "vector"
+    matchedTerms: list[str] = Field(default_factory=list)
 
 
 class SearchMetaResponse(BaseModel):
@@ -121,9 +160,14 @@ class SearchMetaResponse(BaseModel):
     totalAssetCount: int = 0
     indexedChunkCount: int = 0
     totalChunkCount: int = 0
+    totalEntityCount: int = 0
     usedVector: bool = False
     usedFts: bool = False
     degradedToFts: bool = False
+    usedAssetVector: bool = False
+    assetsDegradedToLexical: bool = False
+    loreWarning: str | None = None
+    assetWarning: str | None = None
     warning: str | None = None
 
 
@@ -133,6 +177,6 @@ class SearchResponse(BaseModel):
     query: str
     mode: SearchMode
     lore: list[LoreSearchHitResponse] = Field(default_factory=list)
-    entities: list[dict[str, Any]] = Field(default_factory=list)
+    entities: list[EntitySearchHitResponse] = Field(default_factory=list)
     assets: list[AssetSearchHitResponse] = Field(default_factory=list)
     meta: SearchMetaResponse

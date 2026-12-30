@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
@@ -30,6 +30,7 @@ import {
   type LoreSearchHit,
   type SearchMeta,
 } from '../api/search'
+import { renderHighlightedText } from '../utils/highlightText'
 
 const { Text } = Typography
 
@@ -46,33 +47,6 @@ interface LoreSearchDrawerProps {
   onTriggerReindex: () => void
   onLocateChunk: (hit: LoreSearchHit) => void
   onClose: () => void
-}
-
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function renderHighlightedText(text: string, terms: string[]) {
-  const uniqueTerms = Array.from(
-    new Set(terms.map((t) => t.trim()).filter((t) => t.length > 0)),
-  ).sort((a, b) => b.length - a.length)
-  if (uniqueTerms.length === 0 || !text) {
-    return text
-  }
-
-  const pattern = new RegExp(`(${uniqueTerms.map(escapeRegExp).join('|')})`, 'gi')
-  const parts = text.split(pattern)
-  const lowerSet = new Set(uniqueTerms.map((t) => t.toLowerCase()))
-
-  return parts.map((part, idx) =>
-    lowerSet.has(part.toLowerCase()) ? (
-      <mark key={idx} className="glh-search-highlight">
-        {part}
-      </mark>
-    ) : (
-      <Fragment key={idx}>{part}</Fragment>
-    ),
-  )
 }
 
 export function LoreSearchDrawer({

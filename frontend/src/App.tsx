@@ -9,10 +9,10 @@ import { ThemeProvider } from './context/ThemeProvider'
 import { useThemeMode } from './context/themeContext'
 import { AssetsPage } from './pages/AssetsPage'
 import { EntitiesPage } from './pages/EntitiesPage'
-import { GameModulePlaceholderPage } from './pages/GameModulePlaceholderPage'
 import { HomePage } from './pages/HomePage'
 import { KnowledgePage } from './pages/KnowledgePage'
 import { NotFoundPage } from './pages/NotFoundPage'
+import { SearchPage } from './pages/SearchPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { getEditorialTheme } from './theme/themeConfig'
 
@@ -53,7 +53,7 @@ function ThemedAppRoot() {
                     />
                     <Route
                       path="/games/:gameId/search"
-                      element={<GameModulePlaceholderPage moduleKey="search" />}
+                      element={<SearchPage />}
                     />
                     <Route path="*" element={<NotFoundPage />} />
                   </Route>

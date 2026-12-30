@@ -140,6 +140,12 @@ export function KnowledgePage() {
   )
 
   const urlDocId = searchParams.get('docId')
+  const urlChunkId = searchParams.get('chunkId')
+  const rawUrlSeqIndex = searchParams.get('seqIndex')
+  const urlSeqIndex =
+    rawUrlSeqIndex !== null && /^\d+$/.test(rawUrlSeqIndex)
+      ? Number.parseInt(rawUrlSeqIndex, 10)
+      : null
 
   // Left-pane filters and upload state.
   const [trackedGameId, setTrackedGameId] = useState<string | undefined>(gameId)
@@ -164,9 +170,10 @@ export function KnowledgePage() {
   const [insertAfterChunk, setInsertAfterChunk] = useState<ChunkItem | null>(null)
   const [loreSearchOpen, setLoreSearchOpen] = useState(false)
 
-  // Highlighted chunk target when jumping from LoreSearchDrawer or creating a chunk.
+  // Highlighted chunk target when jumping from LoreSearchDrawer, Search Playground, or creating a chunk.
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null)
   const [pendingJump, setPendingJump] = useState<{ docId: string; page: number } | null>(null)
+  const [trackedUrlJumpKey, setTrackedUrlJumpKey] = useState<string | null>(null)
 
   // Same-game entities directory for linked entity display & chunk drawer selector.
   const [entities, setEntities] = useState<EntityListItem[]>([])
@@ -527,6 +534,40 @@ export function KnowledgePage() {
     chunkPage,
     chunkPageSize,
   ])
+
+  // Apply one-time deep-link ?docId=...&chunkId=...&seqIndex=... during render (no setState in effect).
+  const urlJumpKey =
+    urlDocId && urlChunkId ? `${urlDocId}:${urlChunkId}:${urlSeqIndex ?? ''}` : null
+  if (urlJumpKey && urlJumpKey !== trackedUrlJumpKey) {
+    setTrackedUrlJumpKey(urlJumpKey)
+    setRightViewMode('chunks')
+    setChunkSearchInput('')
+    setDebouncedChunkQuery('')
+    setChunkHeadingFilter(null)
+    if (urlSeqIndex !== null) {
+      const targetPage = Math.floor(urlSeqIndex / chunkPageSize) + 1
+      if (urlDocId === selectedDocId) {
+        setChunkPage(targetPage)
+      } else {
+        setPendingJump({ docId: urlDocId!, page: targetPage })
+      }
+    }
+    setHighlightedChunkId(urlChunkId)
+  }
+
+  // Strip one-time chunkId/seqIndex params from URL once applied.
+  useEffect(() => {
+    if (!urlDocId || !urlChunkId) return
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('chunkId')
+        next.delete('seqIndex')
+        return next
+      },
+      { replace: true },
+    )
+  }, [urlDocId, urlChunkId, setSearchParams])
 
   // Scroll highlighted chunk into view once rendered.
   useEffect(() => {

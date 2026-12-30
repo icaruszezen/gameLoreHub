@@ -17,7 +17,7 @@ def _get_search_service(request: Request) -> SearchService:
 @router.post(
     "/search",
     response_model=SearchResponse,
-    summary="单游戏综合检索（剧情 FTS5+向量 RRF 混合检索、可选 Rerank 与以文搜图）",
+    summary="单游戏综合检索（剧情混合 RAG、实体卡片与关系网联查、以文搜图）",
 )
 async def search_game(
     game_id: str,

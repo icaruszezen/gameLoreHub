@@ -1,10 +1,53 @@
 import { apiRequest } from './client'
 import type { AssetItem } from './assets'
-import type { DocumentCategory } from './documents'
-import type { AssetRole, VlmStatus } from './entities'
+import type { ChunkEmbeddingStatus, DocumentCategory } from './documents'
+import type {
+  AssetRole,
+  EntityBoundAssetItem,
+  EntityListItem,
+  EntityRelationDetailItem,
+  EntityType,
+  VlmStatus,
+} from './entities'
 import type { IndexStatus } from './games'
 
 export type SearchMode = 'all' | 'lore' | 'entities' | 'assets'
+
+export type EntityMatchSource =
+  | 'name'
+  | 'alias'
+  | 'faction'
+  | 'visual_anchor'
+  | 'summary'
+  | 'personality_speech'
+  | 'extra'
+  | 'relation'
+  | 'lore_link'
+  | 'asset_link'
+  | 'filter_focus'
+
+export type AssetMatchMode = 'vector' | 'lexical'
+
+export const SEARCH_MODE_LABELS: Record<SearchMode, string> = {
+  all: '综合三栏',
+  lore: '仅剧情切片',
+  entities: '仅实体关系',
+  assets: '仅视觉素材',
+}
+
+export const ENTITY_MATCH_SOURCE_LABELS: Record<EntityMatchSource, string> = {
+  name: '名称命中',
+  alias: '别名命中',
+  faction: '阵营命中',
+  visual_anchor: '视觉锚点',
+  summary: '简介命中',
+  personality_speech: '性格口癖',
+  extra: '扩展属性',
+  relation: '关系联查',
+  lore_link: '剧情关联',
+  asset_link: '素材关联',
+  filter_focus: '聚焦实体',
+}
 
 export interface SearchRequestPayload {
   query: string
@@ -13,6 +56,7 @@ export interface SearchRequestPayload {
   category?: DocumentCategory | null
   documentId?: string | null
   entityId?: string | null
+  entityType?: EntityType | null
   assetRole?: AssetRole | null
   tags?: string[]
   vlmStatus?: VlmStatus | null
@@ -31,6 +75,8 @@ export interface LoreSearchHit {
   tokenEstimate: number
   linkedEntityIds: string[]
   isManualEdited: boolean
+  embeddingStatus: ChunkEmbeddingStatus
+  updatedAt: string
   score: number
   rrfScore: number
   rerankScore: number | null
@@ -42,10 +88,21 @@ export interface LoreSearchHit {
   matchedTerms: string[]
 }
 
+export interface EntitySearchHit {
+  entity: EntityListItem
+  score: number
+  matchSources: EntityMatchSource[]
+  matchedTerms: string[]
+  relations: EntityRelationDetailItem[]
+  assets: EntityBoundAssetItem[]
+}
+
 export interface AssetSearchHit {
   asset: AssetItem
   score: number
   distance: number
+  matchMode: AssetMatchMode
+  matchedTerms: string[]
 }
 
 export interface SearchMeta {
@@ -59,9 +116,14 @@ export interface SearchMeta {
   totalAssetCount: number
   indexedChunkCount: number
   totalChunkCount: number
+  totalEntityCount: number
   usedVector: boolean
   usedFts: boolean
   degradedToFts: boolean
+  usedAssetVector: boolean
+  assetsDegradedToLexical: boolean
+  loreWarning: string | null
+  assetWarning: string | null
   warning: string | null
 }
 
@@ -69,7 +131,7 @@ export interface SearchResponse {
   query: string
   mode: SearchMode
   lore: LoreSearchHit[]
-  entities: unknown[]
+  entities: EntitySearchHit[]
   assets: AssetSearchHit[]
   meta: SearchMeta
 }
