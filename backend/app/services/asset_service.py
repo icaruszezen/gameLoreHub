@@ -33,6 +33,7 @@ from app.schemas.assets import (
     AssetUpdateRequest,
     AssetUploadItemResult,
     AssetUploadResponse,
+    VectorSyncResponse,
     normalize_tags,
 )
 from app.schemas.entities import (
@@ -42,12 +43,21 @@ from app.schemas.entities import (
     VlmStatus,
 )
 from app.schemas.games import DeleteResultResponse
+from app.schemas.jobs import JobResponse, VlmBatchRequest
+from app.services.asset_vector_service import (
+    AssetVectorService,
+    delete_asset_vectors_sync,
+    read_asset_vector_coverage_sync,
+)
 from app.services.entity_service import validate_entity_id
 from app.services.image_processing import (
     ProcessedImage,
     process_image_bytes,
     write_bytes_atomic,
 )
+from app.services.model_client import ModelNotConfiguredError
+from app.services.settings_service import SettingsService
+from app.workers.job_manager import JobManager
 
 logger = logging.getLogger("gamelorehub.asset_service")
 
@@ -114,11 +124,17 @@ class AssetService:
         *,
         global_db: GlobalDatabase,
         context_manager: GameContextManager,
+        settings_service: SettingsService | None = None,
+        vector_service: AssetVectorService | None = None,
+        job_manager: JobManager | None = None,
         max_asset_size_bytes: int = 50 * 1024 * 1024,
         thumb_max_edge: int = 400,
     ) -> None:
         self._global_db = global_db
         self._context_manager = context_manager
+        self._settings_service = settings_service
+        self._vector_service = vector_service
+        self._job_manager = job_manager
         self._max_asset_size_bytes = max_asset_size_bytes
         self._thumb_max_edge = thumb_max_edge
 
@@ -132,6 +148,8 @@ class AssetService:
                 details={"gameId": safe_id},
             )
         ctx = await self._context_manager.get_context(safe_id)
+        if self._job_manager is not None:
+            await self._job_manager._ensure_game_recovered(ctx)
         return safe_id, record, ctx
 
     async def _read_upload_bounded(self, upload: UploadFile) -> bytes:
@@ -163,10 +181,7 @@ class AssetService:
         tags: list[str] | None = None,
         auto_vlm: bool = False,
     ) -> AssetUploadResponse:
-        """Upload one or more images with per-file fault tolerance and SHA-256 deduplication."""
-        # auto_vlm is accepted for API contract compatibility; async VLM queue lands in Task 6.
-        _ = auto_vlm
-
+        """Upload images with per-file fault tolerance, SHA-256 dedupe, and optional auto-VLM."""
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         if not files:
             raise BadRequestError("请至少选择一个图片文件上传", code="NO_FILES_PROVIDED")
@@ -262,12 +277,83 @@ class AssetService:
                 except Exception:
                     pass
 
+        vlm_job_id: str | None = None
+        vlm_job: JobResponse | None = None
+        vlm_warning: str | None = None
+        queued_vlm_ids: set[str] = set()
+
+        if auto_vlm and self._job_manager is not None:
+            eligible_vlm_ids: list[str] = []
+            seen_vlm: set[str] = set()
+            for item in results:
+                if item.asset is None:
+                    continue
+                aid = item.asset.id
+                if aid in seen_vlm:
+                    continue
+                # Enqueue created assets plus duplicate hits that are untagged or failed.
+                if item.status == "created" or (
+                    item.status == "duplicate" and item.asset.vlmStatus in ("none", "error")
+                ):
+                    seen_vlm.add(aid)
+                    eligible_vlm_ids.append(aid)
+
+            if eligible_vlm_ids:
+                try:
+                    batch_res = await self._job_manager.enqueue_vlm_batch(
+                        safe_game_id,
+                        VlmBatchRequest(assetIds=eligible_vlm_ids, force=False),
+                    )
+                    vlm_job_id = batch_res.jobId
+                    vlm_job = batch_res.job
+                    queued_vlm_ids = set(batch_res.queuedAssetIds)
+                    if queued_vlm_ids:
+                        for item in results:
+                            if item.asset is not None and item.asset.id in queued_vlm_ids:
+                                item.asset.vlmStatus = "queued"
+                                item.asset.vlmError = None
+                except ModelNotConfiguredError:
+                    vlm_warning = (
+                        "素材已上传成功，但尚未配置 VLM 视觉理解模型，暂未启动自动打标，"
+                        "请前往「模型与系统设置」完成配置"
+                    )
+                except AppError as exc:
+                    vlm_warning = f"素材已上传成功，但启动自动 VLM 打标失败：{exc.message}"
+
+        vector_sync: VectorSyncResponse | None = None
+        if self._vector_service is not None:
+            sync_ids: list[str] = []
+            seen_sync: set[str] = set()
+            for item in results:
+                if item.asset is None:
+                    continue
+                aid = item.asset.id
+                if aid in queued_vlm_ids or aid in seen_sync:
+                    continue
+                has_metadata = (
+                    (item.status == "created" and (bool(normalized_tags) or item.bindingAdded))
+                    or (item.status == "duplicate" and item.bindingAdded)
+                )
+                if has_metadata:
+                    seen_sync.add(aid)
+                    sync_ids.append(aid)
+            if sync_ids:
+                vector_sync = await self._vector_service.sync_assets(
+                    safe_game_id,
+                    sync_ids,
+                    strict=False,
+                )
+
         return AssetUploadResponse(
             items=results,
             totalCount=len(results),
             createdCount=created_count,
             duplicateCount=duplicate_count,
             failedCount=failed_count,
+            vlmJobId=vlm_job_id,
+            vlmJob=vlm_job,
+            vlmWarning=vlm_warning,
+            vectorSync=vector_sync,
         )
 
     async def _store_single_processed_asset(
@@ -447,12 +533,17 @@ class AssetService:
 
         cleaned_tag = tag.strip().casefold() if tag and tag.strip() else None
         cleaned_q = q.strip().casefold() if q and q.strip() else None
+        global_dim: int | None = None
+        if self._settings_service is not None:
+            raw_models = await self._settings_service.get_raw_models_config()
+            global_dim = raw_models.embedding.dimensions
 
         return await ctx.run_read(
             lambda conn: self._list_assets_sync(
                 conn,
                 game_id=safe_game_id,
                 game_cover_asset_id=game_record.cover_asset_id,
+                global_dim=global_dim,
                 filter_unassigned=filter_unassigned,
                 entity_id=safe_entity_id,
                 asset_role=asset_role,
@@ -530,7 +621,17 @@ class AssetService:
                 game_cover_asset_id=game_record.cover_asset_id,
             )
 
-        return await ctx.run_write(_update)
+        should_resync_vector = bool(
+            {"tags", "vlmCaption"} & payload.model_fields_set
+        )
+        detail = await ctx.run_write(_update)
+        if should_resync_vector and self._vector_service is not None:
+            detail.vectorSync = await self._vector_service.sync_assets(
+                safe_game_id,
+                [safe_asset_id],
+                strict=False,
+            )
+        return detail
 
     async def replace_asset_entities(
         self,
@@ -606,7 +707,14 @@ class AssetService:
                 game_cover_asset_id=game_record.cover_asset_id,
             )
 
-        return await ctx.run_write(_replace)
+        detail = await ctx.run_write(_replace)
+        if self._vector_service is not None:
+            detail.vectorSync = await self._vector_service.sync_assets(
+                safe_game_id,
+                [safe_asset_id],
+                strict=False,
+            )
+        return detail
 
     async def delete_asset(self, game_id: str, asset_id: str) -> DeleteResultResponse:
         """Delete an asset, clear dangling entity/game cover references, and remove disk files."""
@@ -637,6 +745,7 @@ class AssetService:
                 """,
                 (now, safe_asset_id),
             )
+            delete_asset_vectors_sync(conn, [safe_asset_id])
             conn.execute("DELETE FROM assets WHERE id = ?", (safe_asset_id,))
             return asset_path, thumb_path
 
@@ -694,14 +803,24 @@ class AssetService:
                     [now, *updated_asset_ids],
                 )
 
-            return AssetBatchEntitiesResponse(
-                updatedCount=len(updated_asset_ids),
-                addedBindingCount=added_count,
-                skippedCount=skipped_count,
-                missingAssetIds=missing_ids,
+            return (
+                AssetBatchEntitiesResponse(
+                    updatedCount=len(updated_asset_ids),
+                    addedBindingCount=added_count,
+                    skippedCount=skipped_count,
+                    missingAssetIds=missing_ids,
+                ),
+                updated_asset_ids,
             )
 
-        return await ctx.run_write(_batch_bind)
+        response, updated_asset_ids = await ctx.run_write(_batch_bind)
+        if updated_asset_ids and self._vector_service is not None:
+            response.vectorSync = await self._vector_service.sync_assets(
+                safe_game_id,
+                updated_asset_ids,
+                strict=False,
+            )
+        return response
 
     async def batch_update_tags(
         self,
@@ -722,7 +841,7 @@ class AssetService:
             missing_ids = [aid for aid in payload.assetIds if aid not in found_map]
 
             now = utc_now_iso()
-            updated_count = 0
+            updated_asset_ids: list[str] = []
             for aid in payload.assetIds:
                 current_tags = found_map.get(aid)
                 if current_tags is None:
@@ -748,14 +867,24 @@ class AssetService:
                         "UPDATE assets SET tags_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(next_tags, ensure_ascii=False), now, aid),
                     )
-                    updated_count += 1
+                    updated_asset_ids.append(aid)
 
-            return AssetBatchTagsResponse(
-                updatedCount=updated_count,
-                missingAssetIds=missing_ids,
+            return (
+                AssetBatchTagsResponse(
+                    updatedCount=len(updated_asset_ids),
+                    missingAssetIds=missing_ids,
+                ),
+                updated_asset_ids,
             )
 
-        return await ctx.run_write(_batch_tags)
+        response, updated_asset_ids = await ctx.run_write(_batch_tags)
+        if updated_asset_ids and self._vector_service is not None:
+            response.vectorSync = await self._vector_service.sync_assets(
+                safe_game_id,
+                updated_asset_ids,
+                strict=False,
+            )
+        return response
 
     async def batch_delete_assets(
         self,
@@ -789,6 +918,7 @@ class AssetService:
                     """,
                     [now, *deleted_ids],
                 )
+                delete_asset_vectors_sync(conn, deleted_ids)
                 conn.execute(
                     f"DELETE FROM assets WHERE id IN ({del_placeholders})",
                     deleted_ids,
@@ -1111,6 +1241,7 @@ class AssetService:
         *,
         game_id: str,
         game_cover_asset_id: str | None,
+        global_dim: int | None,
         filter_unassigned: bool,
         entity_id: str | None,
         asset_role: AssetRole | None,
@@ -1265,6 +1396,7 @@ class AssetService:
             for row in page_rows
         ]
 
+        coverage = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
         return AssetListResponse(
             items=items,
             total=total,
@@ -1274,4 +1406,9 @@ class AssetService:
             unassignedCount=unassigned_count,
             vlmStatusCounts=vlm_status_counts,
             availableTags=available_tags,
+            indexedAssetCount=coverage.indexed_asset_count,
+            indexableAssetCount=coverage.indexable_asset_count,
+            indexStatus=coverage.index_status,
+            embeddingDim=coverage.embedding_dim,
+            globalEmbeddingDim=coverage.global_embedding_dim,
         )

@@ -5,7 +5,8 @@ import type {
   EntityType,
   VlmStatus,
 } from './entities'
-import type { DeleteResultResponse } from './games'
+import type { DeleteResultResponse, IndexStatus } from './games'
+import type { JobItem } from './jobs'
 
 export const UNASSIGNED_ENTITY_FILTER = 'unassigned'
 
@@ -102,7 +103,24 @@ export interface AssetItem {
   updatedAt: string
 }
 
-export type AssetDetail = AssetItem
+export type VectorSyncStatus =
+  | 'synced'
+  | 'skipped'
+  | 'unconfigured'
+  | 'dim_mismatch'
+  | 'error'
+
+export interface VectorSyncResult {
+  status: VectorSyncStatus
+  message: string | null
+  code: string | null
+  indexedCount: number
+  skippedCount: number
+}
+
+export interface AssetDetail extends AssetItem {
+  vectorSync?: VectorSyncResult | null
+}
 
 export interface AssetListResponse {
   items: AssetItem[]
@@ -113,6 +131,11 @@ export interface AssetListResponse {
   unassignedCount: number
   vlmStatusCounts: Record<VlmStatus, number>
   availableTags: string[]
+  indexedAssetCount: number
+  indexableAssetCount: number
+  indexStatus: IndexStatus
+  embeddingDim: number | null
+  globalEmbeddingDim: number | null
 }
 
 export interface AssetListQuery {
@@ -143,6 +166,10 @@ export interface AssetUploadResponse {
   createdCount: number
   duplicateCount: number
   failedCount: number
+  vlmJobId?: string | null
+  vlmJob?: JobItem | null
+  vlmWarning?: string | null
+  vectorSync?: VectorSyncResult | null
 }
 
 export interface AssetUploadOptions {
@@ -172,6 +199,7 @@ export interface AssetBatchEntitiesResponse {
   addedBindingCount: number
   skippedCount: number
   missingAssetIds: string[]
+  vectorSync?: VectorSyncResult | null
 }
 
 export interface AssetBatchTagsPayload {
@@ -183,6 +211,7 @@ export interface AssetBatchTagsPayload {
 export interface AssetBatchTagsResponse {
   updatedCount: number
   missingAssetIds: string[]
+  vectorSync?: VectorSyncResult | null
 }
 
 export interface AssetBatchDeletePayload {

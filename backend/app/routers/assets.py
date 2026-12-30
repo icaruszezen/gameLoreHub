@@ -25,13 +25,19 @@ from app.schemas.assets import (
 )
 from app.schemas.entities import AssetRole, VlmStatus
 from app.schemas.games import DeleteResultResponse
+from app.schemas.jobs import VlmBatchRequest, VlmBatchResponse
 from app.services.asset_service import AssetService
+from app.workers.job_manager import JobManager
 
 router = APIRouter(prefix="/api/v1/games/{game_id}/assets", tags=["assets"])
 
 
 def _get_asset_service(request: Request) -> AssetService:
     return request.app.state.asset_service
+
+
+def _get_job_manager(request: Request) -> JobManager:
+    return request.app.state.job_manager
 
 
 def _parse_upload_tags(raw_tags: str | None) -> list[str]:
@@ -91,6 +97,20 @@ async def upload_assets(
         tags=parsed_tags,
         auto_vlm=auto_vlm,
     )
+
+
+@router.post(
+    "/vlm-batch",
+    response_model=VlmBatchResponse,
+    summary="触发批量异步 VLM 视觉语义打标任务（支持重试失败项与覆盖开关）",
+)
+async def trigger_vlm_batch(
+    game_id: str,
+    payload: VlmBatchRequest,
+    request: Request,
+) -> VlmBatchResponse:
+    """Enqueue a concurrency-bounded background VLM tagging job for selected or failed assets."""
+    return await _get_job_manager(request).enqueue_vlm_batch(game_id, payload)
 
 
 @router.post(

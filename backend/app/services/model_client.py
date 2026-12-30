@@ -1,0 +1,629 @@
+"""OpenAI-compatible Embedding and VLM inference clients for RAG and visual tagging."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from app.errors import AppError, BadRequestError
+from app.services.image_processing import encode_image_data_uri
+from app.services.settings_service import (
+    RawEmbeddingConfig,
+    RawVlmConfig,
+    SettingsService,
+)
+
+logger = logging.getLogger("gamelorehub.model_client")
+
+DEFAULT_EMBEDDING_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
+DEFAULT_VLM_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+
+MAX_CAPTION_LENGTH = 4000
+MAX_VLM_SUGGESTED_TAGS = 8
+MAX_VLM_TAG_LENGTH = 24
+
+_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+ASSET_ROLE_ZH_LABELS: dict[str, str] = {
+    "default_portrait": "默认立绘",
+    "three_view": "三视图",
+    "battle_damaged": "战损差分",
+    "expression": "表情差分",
+    "scene_ref": "场景参考",
+    "prop_ref": "道具参考",
+    "cg_screenshot": "剧情 CG / 截图",
+    "other": "其他素材",
+}
+
+ENTITY_TYPE_ZH_LABELS: dict[str, str] = {
+    "character": "角色",
+    "scene": "场景",
+    "prop": "道具",
+    "faction": "势力",
+    "concept": "世界观概念",
+}
+
+VLM_SYSTEM_PROMPT = """你是面向游戏世界观整理与二创分镜素材库的专业视觉标注助手。
+请严格基于图片中实际可见的画面内容，用清晰、客观、具象的简体中文进行视觉描述与标签提炼。
+重点覆盖以下维度（画面中实际出现的内容才描述，切勿臆测画面外信息）：
+1. 画风与呈现形式（如二次元赛璐璐立绘、厚涂原画、3D 实时截图、水墨国风、像素风等）
+2. 人物外观与状态（人数、发色发型、瞳色、服饰款式与配色、显著配饰/武器、表情与动作姿态）
+3. 场景环境与氛围（室内外地点、建筑或自然地貌、天气、时间段、主色调与光影方向）
+4. 构图景别与关键物件（特写/半身/全身/远景、视角、画面核心道具或特效元素）
+
+请仅返回一个合法的 JSON 对象，不要附加 Markdown 代码块或任何额外解释，格式严格如下：
+{"caption": "80到240字连贯自然的中文画面视觉描述", "tags": ["3到6个2到8字的中文检索关键词"]}"""
+
+
+class ModelNotConfiguredError(BadRequestError):
+    """Raised when a required model endpoint (Embedding or VLM) is not configured."""
+
+    def __init__(self, target: str, message: str) -> None:
+        code = f"{target.upper()}_NOT_CONFIGURED"
+        super().__init__(message, code=code, details={"target": target})
+
+
+class UpstreamModelError(AppError):
+    """Raised when an upstream OpenAI-compatible model endpoint fails or returns invalid data."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "UPSTREAM_MODEL_ERROR",
+        status_code: int = 502,
+        details: Any = None,
+    ) -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            status_code=status_code,
+            details=details,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingBatchResult:
+    """Validated embedding vectors returned by an OpenAI-compatible /embeddings call."""
+
+    vectors: list[list[float]]
+    dimension: int
+    model: str
+    configured_dimensions: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class VlmEntityHint:
+    """Optional weak context for an already-bound entity when captioning an asset."""
+
+    name: str
+    entity_type: str
+    asset_role: str
+    aliases: tuple[str, ...] = ()
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VlmCaptionResult:
+    """Parsed visual caption and optional suggested tags returned by a VLM."""
+
+    caption: str
+    suggested_tags: list[str]
+    structured: bool
+    model: str
+
+
+def build_model_endpoint(
+    base_url: str,
+    default_suffix: str,
+    *,
+    terminal_suffixes: tuple[str, ...],
+) -> str:
+    """Build a normalized OpenAI-compatible API endpoint URL."""
+    cleaned = base_url.rstrip("/")
+    path = urlparse(cleaned).path.rstrip("/")
+    for suffix in terminal_suffixes:
+        if path.endswith(suffix):
+            return cleaned
+    return f"{cleaned}{default_suffix}"
+
+
+def _extract_upstream_error_detail(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        text = response.text.strip()
+        return text[:300] if text else f"HTTP {response.status_code}"
+
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("msg") or err.get("detail")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()[:300]
+        elif isinstance(err, str) and err.strip():
+            return err.strip()[:300]
+
+        for key in ("message", "detail", "msg"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:300]
+
+    text = response.text.strip()
+    return text[:300] if text else f"HTTP {response.status_code}"
+
+
+def _classify_http_error(status_code: int) -> str:
+    if status_code in (401, 403):
+        return "UPSTREAM_AUTH_ERROR"
+    if status_code == 404:
+        return "UPSTREAM_NOT_FOUND"
+    if status_code == 429:
+        return "UPSTREAM_RATE_LIMITED"
+    if status_code >= 500:
+        return "UPSTREAM_SERVER_ERROR"
+    return "UPSTREAM_HTTP_ERROR"
+
+
+def _build_headers(api_key: str) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _extract_chat_message_text(payload: Any) -> str:
+    """Extract plain text from OpenAI-compatible choices[0].message.content."""
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    message = first.get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _clean_suggested_tags(raw_tags: Any) -> list[str]:
+    items: list[str] = []
+    if isinstance(raw_tags, list):
+        for elem in raw_tags:
+            if isinstance(elem, str):
+                items.append(elem)
+    elif isinstance(raw_tags, str):
+        for part in re.split(r"[,，、;/|\n]+", raw_tags):
+            if part.strip():
+                items.append(part)
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        tag = raw.strip().lstrip("#").strip()
+        if not tag or len(tag) > MAX_VLM_TAG_LENGTH:
+            continue
+        key = tag.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(tag)
+        if len(cleaned) >= MAX_VLM_SUGGESTED_TAGS:
+            break
+    return cleaned
+
+
+def _try_parse_json_object(text: str) -> dict[str, Any] | None:
+    candidate = text.strip()
+    if not candidate:
+        return None
+
+    fence_match = _JSON_FENCE_RE.match(candidate)
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end > start:
+        snippet = candidate[start : end + 1]
+        try:
+            parsed = json.loads(snippet)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    return None
+
+
+def parse_vlm_output(raw_text: str, *, model: str) -> VlmCaptionResult:
+    """Parse structured JSON {caption, tags} from VLM output with plain-text fallback."""
+    cleaned_raw = raw_text.strip()
+    if not cleaned_raw:
+        raise UpstreamModelError(
+            "VLM 返回了空的画面描述内容",
+            code="INVALID_MODEL_RESPONSE",
+            details={"model": model},
+        )
+
+    parsed_obj = _try_parse_json_object(cleaned_raw)
+    if parsed_obj is not None:
+        raw_caption: Any = (
+            parsed_obj.get("caption")
+            or parsed_obj.get("description")
+            or parsed_obj.get("summary")
+        )
+        if isinstance(raw_caption, str) and raw_caption.strip():
+            caption = raw_caption.strip()[:MAX_CAPTION_LENGTH]
+            suggested_tags = _clean_suggested_tags(parsed_obj.get("tags"))
+            return VlmCaptionResult(
+                caption=caption,
+                suggested_tags=suggested_tags,
+                structured=True,
+                model=model,
+            )
+
+    # Graceful fallback for models that ignore JSON formatting instructions.
+    fence_match = _JSON_FENCE_RE.match(cleaned_raw)
+    fallback_text = fence_match.group(1).strip() if fence_match else cleaned_raw
+    fallback_text = fallback_text[:MAX_CAPTION_LENGTH].strip()
+    if not fallback_text:
+        raise UpstreamModelError(
+            "VLM 返回了空的画面描述内容",
+            code="INVALID_MODEL_RESPONSE",
+            details={"model": model},
+        )
+
+    return VlmCaptionResult(
+        caption=fallback_text,
+        suggested_tags=[],
+        structured=False,
+        model=model,
+    )
+
+
+def build_vlm_user_prompt(
+    *,
+    game_name: str = "",
+    art_style_anchor: str = "",
+    bound_entities: list[VlmEntityHint] | None = None,
+) -> str:
+    """Build the user prompt with optional weak reference hints (never overriding visual truth)."""
+    lines = ["请分析这张游戏视觉素材，按要求返回 JSON（包含 caption 和 tags）。"]
+
+    context_lines: list[str] = []
+    if game_name.strip():
+        context_lines.append(f"- 所属游戏：{game_name.strip()}")
+    if art_style_anchor.strip():
+        context_lines.append(f"- 游戏画风锚点：{art_style_anchor.strip()[:300]}")
+    if bound_entities:
+        entity_parts: list[str] = []
+        for hint in bound_entities[:8]:
+            type_label = ENTITY_TYPE_ZH_LABELS.get(hint.entity_type, hint.entity_type)
+            role_label = ASSET_ROLE_ZH_LABELS.get(hint.asset_role, hint.asset_role)
+            part = f"{hint.name}（{type_label} / {role_label}）"
+            if hint.note.strip():
+                part += f"[{hint.note.strip()[:60]}]"
+            entity_parts.append(part)
+        if entity_parts:
+            context_lines.append(f"- 已关联实体参考：{'、'.join(entity_parts)}")
+
+    if context_lines:
+        lines.append("")
+        lines.append(
+            "以下背景信息仅作名词与画风弱参考，请严格依据画面实际可见内容进行客观描述，切勿脑补画面中未出现的元素："
+        )
+        lines.extend(context_lines)
+
+    return "\n".join(lines)
+
+
+class ModelClientService:
+    """Runtime OpenAI-compatible client for Embedding generation and VLM image captioning."""
+
+    def __init__(
+        self,
+        settings_service: SettingsService,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        embedding_timeout: httpx.Timeout = DEFAULT_EMBEDDING_TIMEOUT,
+        vlm_timeout: httpx.Timeout = DEFAULT_VLM_TIMEOUT,
+    ) -> None:
+        self._settings_service = settings_service
+        self._transport = transport
+        self._embedding_timeout = embedding_timeout
+        self._vlm_timeout = vlm_timeout
+
+    async def get_embedding_config(self) -> RawEmbeddingConfig:
+        """Return validated Embedding configuration or raise EMBEDDING_NOT_CONFIGURED."""
+        raw = await self._settings_service.get_raw_models_config()
+        cfg = raw.embedding
+        if not cfg.base_url.strip() or not cfg.model.strip():
+            raise ModelNotConfiguredError(
+                "embedding",
+                "尚未配置 Embedding 向量模型，请先前往「模型与系统设置」完成配置并保存",
+            )
+        return cfg
+
+    async def get_vlm_config(self) -> RawVlmConfig:
+        """Return validated VLM configuration or raise VLM_NOT_CONFIGURED."""
+        raw = await self._settings_service.get_raw_models_config()
+        cfg = raw.vlm
+        if not cfg.base_url.strip() or not cfg.model.strip():
+            raise ModelNotConfiguredError(
+                "vlm",
+                "尚未配置 VLM 视觉理解模型，请先前往「模型与系统设置」完成配置并保存",
+            )
+        return cfg
+
+    async def embed_texts(self, texts: list[str]) -> EmbeddingBatchResult:
+        """Generate embedding vectors for one or more texts via OpenAI-compatible /embeddings."""
+        if not texts:
+            raise BadRequestError("向量化输入文本不能为空", code="EMPTY_EMBEDDING_INPUT")
+        cleaned_texts = [t.strip() for t in texts]
+        if any(not t for t in cleaned_texts):
+            raise BadRequestError("向量化输入中包含空文本", code="EMPTY_EMBEDDING_INPUT")
+
+        cfg = await self.get_embedding_config()
+        endpoint = build_model_endpoint(
+            cfg.base_url,
+            "/embeddings",
+            terminal_suffixes=("/embeddings",),
+        )
+        body: dict[str, Any] = {
+            "model": cfg.model,
+            "input": cleaned_texts if len(cleaned_texts) > 1 else cleaned_texts[0],
+        }
+        if cfg.dimensions is not None:
+            body["dimensions"] = cfg.dimensions
+
+        response = await self._post_json(
+            target="embedding",
+            endpoint=endpoint,
+            api_key=cfg.api_key,
+            body=body,
+            timeout=self._embedding_timeout,
+        )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise UpstreamModelError(
+                "Embedding 上游响应不是合法的 JSON 格式",
+                code="INVALID_MODEL_RESPONSE",
+                details={"endpoint": endpoint, "model": cfg.model},
+            ) from exc
+
+        vectors = self._extract_embedding_vectors(payload, expected_count=len(cleaned_texts))
+        dimension = len(vectors[0])
+        return EmbeddingBatchResult(
+            vectors=vectors,
+            dimension=dimension,
+            model=cfg.model,
+            configured_dimensions=cfg.dimensions,
+        )
+
+    async def embed_text(self, text: str) -> tuple[list[float], EmbeddingBatchResult]:
+        """Generate a single embedding vector and return (vector, batch_meta)."""
+        result = await self.embed_texts([text])
+        return result.vectors[0], result
+
+    async def caption_image(
+        self,
+        *,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        game_name: str = "",
+        art_style_anchor: str = "",
+        bound_entities: list[VlmEntityHint] | None = None,
+    ) -> VlmCaptionResult:
+        """Call OpenAI-compatible VLM /chat/completions to generate visual caption & tags."""
+        cfg = await self.get_vlm_config()
+        endpoint = build_model_endpoint(
+            cfg.base_url,
+            "/chat/completions",
+            terminal_suffixes=("/chat/completions",),
+        )
+        data_uri = encode_image_data_uri(image_bytes, mime_type=mime_type)
+        user_prompt = build_vlm_user_prompt(
+            game_name=game_name,
+            art_style_anchor=art_style_anchor,
+            bound_entities=bound_entities,
+        )
+
+        body: dict[str, Any] = {
+            "model": cfg.model,
+            "messages": [
+                {"role": "system", "content": VLM_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_prompt},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ],
+                },
+            ],
+            "max_tokens": 600,
+            "temperature": 0.2,
+        }
+
+        response = await self._post_json(
+            target="vlm",
+            endpoint=endpoint,
+            api_key=cfg.api_key,
+            body=body,
+            timeout=self._vlm_timeout,
+        )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise UpstreamModelError(
+                "VLM 上游响应不是合法的 JSON 格式",
+                code="INVALID_MODEL_RESPONSE",
+                details={"endpoint": endpoint, "model": cfg.model},
+            ) from exc
+
+        raw_text = _extract_chat_message_text(payload)
+        if not raw_text:
+            raise UpstreamModelError(
+                "VLM 返回成功，但未解析到有效的 choices[0].message.content 文本",
+                code="INVALID_MODEL_RESPONSE",
+                details={"endpoint": endpoint, "model": cfg.model},
+            )
+
+        return parse_vlm_output(raw_text, model=cfg.model)
+
+    async def _post_json(
+        self,
+        *,
+        target: str,
+        endpoint: str,
+        api_key: str,
+        body: dict[str, Any],
+        timeout: httpx.Timeout,
+    ) -> httpx.Response:
+        headers = _build_headers(api_key)
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                transport=self._transport,
+                follow_redirects=True,
+            ) as client:
+                response = await client.post(endpoint, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            logger.warning("Model request timeout: target=%s endpoint=%s", target, endpoint)
+            raise UpstreamModelError(
+                f"请求 {target.upper()} 上游模型服务超时，请检查网络连通性或模型负载",
+                code="UPSTREAM_TIMEOUT",
+                details={"target": target, "endpoint": endpoint},
+            ) from exc
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Model request connection error: target=%s endpoint=%s err=%s",
+                target,
+                endpoint,
+                exc,
+            )
+            raise UpstreamModelError(
+                f"无法连接到 {target.upper()} 上游模型服务：{exc}",
+                code="UPSTREAM_CONNECTION_ERROR",
+                details={"target": target, "endpoint": endpoint},
+            ) from exc
+
+        if response.status_code >= 400:
+            detail = _extract_upstream_error_detail(response)
+            raise UpstreamModelError(
+                f"{target.upper()} 上游返回 HTTP {response.status_code}：{detail}",
+                code=_classify_http_error(response.status_code),
+                details={
+                    "target": target,
+                    "endpoint": endpoint,
+                    "upstreamStatus": response.status_code,
+                },
+            )
+
+        return response
+
+    @staticmethod
+    def _extract_embedding_vectors(
+        payload: Any,
+        *,
+        expected_count: int,
+    ) -> list[list[float]]:
+        if not isinstance(payload, dict):
+            raise UpstreamModelError(
+                "Embedding 响应格式非法，期望 JSON 对象",
+                code="INVALID_MODEL_RESPONSE",
+            )
+        data = payload.get("data")
+        if not isinstance(data, list) or len(data) != expected_count:
+            raise UpstreamModelError(
+                f"Embedding 返回条数不匹配（期望 {expected_count} 条，实际 "
+                f"{len(data) if isinstance(data, list) else 0} 条）",
+                code="INVALID_MODEL_RESPONSE",
+            )
+
+        indexed_items: list[tuple[int, dict[str, Any]]] = []
+        for pos, item in enumerate(data):
+            if not isinstance(item, dict):
+                raise UpstreamModelError(
+                    "Embedding 响应 data 项格式非法",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            idx = item.get("index", pos)
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                idx = pos
+            indexed_items.append((idx, item))
+
+        indexed_items.sort(key=lambda pair: pair[0])
+
+        vectors: list[list[float]] = []
+        expected_dim: int | None = None
+        for _, item in indexed_items:
+            raw_vec = item.get("embedding")
+            if not isinstance(raw_vec, list) or not raw_vec:
+                raise UpstreamModelError(
+                    "Embedding 响应缺少有效的浮点向量数组",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            parsed_vec: list[float] = []
+            for value in raw_vec:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise UpstreamModelError(
+                        "Embedding 向量包含非数值元素",
+                        code="INVALID_MODEL_RESPONSE",
+                    )
+                fval = float(value)
+                if not math.isfinite(fval):
+                    raise UpstreamModelError(
+                        "Embedding 向量包含 NaN/Inf 非法数值",
+                        code="INVALID_MODEL_RESPONSE",
+                    )
+                parsed_vec.append(fval)
+
+            if expected_dim is None:
+                expected_dim = len(parsed_vec)
+            elif len(parsed_vec) != expected_dim:
+                raise UpstreamModelError(
+                    f"同批次返回的 Embedding 向量维度不一致（{expected_dim} vs {len(parsed_vec)}）",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            vectors.append(parsed_vec)
+
+        return vectors

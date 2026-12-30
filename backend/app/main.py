@@ -17,14 +17,17 @@ from app.db.global_db import GlobalDatabase
 from app.errors import register_exception_handlers
 from app.logging import configure_logging
 from app.middleware import RequestContextMiddleware
-from app.routers import assets, entities, games, health
+from app.routers import assets, entities, games, health, jobs, search
 from app.routers import settings as settings_router
 from app.services.asset_service import AssetService
+from app.services.asset_vector_service import AssetVectorService
 from app.services.entity_service import EntityService
 from app.services.game_service import GameService
+from app.services.model_client import ModelClientService
 from app.services.model_probe import ModelProbeService
 from app.services.settings_service import SettingsService
 from app.static_spa import register_spa_routes
+from app.workers.job_manager import JobManager
 
 logger = logging.getLogger("gamelorehub.app")
 
@@ -33,6 +36,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     probe_transport: httpx.AsyncBaseTransport | None = None,
+    model_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     active_settings = settings or get_settings()
@@ -45,6 +49,22 @@ def create_app(
         settings_service,
         transport=probe_transport,
     )
+    model_client_service = ModelClientService(
+        settings_service,
+        transport=model_transport if model_transport is not None else probe_transport,
+    )
+    asset_vector_service = AssetVectorService(
+        global_db=global_db,
+        context_manager=context_manager,
+        settings_service=settings_service,
+        model_client=model_client_service,
+    )
+    job_manager = JobManager(
+        global_db=global_db,
+        context_manager=context_manager,
+        model_client=model_client_service,
+        vector_service=asset_vector_service,
+    )
     game_service = GameService(
         global_db=global_db,
         context_manager=context_manager,
@@ -53,10 +73,14 @@ def create_app(
     entity_service = EntityService(
         global_db=global_db,
         context_manager=context_manager,
+        vector_service=asset_vector_service,
     )
     asset_service = AssetService(
         global_db=global_db,
         context_manager=context_manager,
+        settings_service=settings_service,
+        vector_service=asset_vector_service,
+        job_manager=job_manager,
         max_asset_size_bytes=active_settings.max_asset_size_bytes,
         thumb_max_edge=active_settings.asset_thumb_max_edge,
     )
@@ -77,6 +101,7 @@ def create_app(
         try:
             yield
         finally:
+            await job_manager.shutdown()
             await context_manager.close_all()
             await global_db.close()
             logger.info("Shutting down %s", active_settings.app_name)
@@ -91,6 +116,9 @@ def create_app(
     application.state.game_context_manager = context_manager
     application.state.settings_service = settings_service
     application.state.model_probe_service = model_probe_service
+    application.state.model_client_service = model_client_service
+    application.state.asset_vector_service = asset_vector_service
+    application.state.job_manager = job_manager
     application.state.game_service = game_service
     application.state.entity_service = entity_service
     application.state.asset_service = asset_service
@@ -113,6 +141,8 @@ def create_app(
     application.include_router(games.router)
     application.include_router(entities.router)
     application.include_router(assets.router)
+    application.include_router(jobs.router)
+    application.include_router(search.router)
     register_spa_routes(application, active_settings.frontend_dist_dir)
 
     return application

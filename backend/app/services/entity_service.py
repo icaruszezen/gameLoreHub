@@ -27,6 +27,7 @@ from app.schemas.entities import (
     RelationCreateRequest,
 )
 from app.schemas.games import DeleteResultResponse
+from app.services.asset_vector_service import AssetVectorService
 
 
 def validate_entity_id(entity_id: str) -> str:
@@ -91,9 +92,11 @@ class EntityService:
         *,
         global_db: GlobalDatabase,
         context_manager: GameContextManager,
+        vector_service: AssetVectorService | None = None,
     ) -> None:
         self._global_db = global_db
         self._context_manager = context_manager
+        self._vector_service = vector_service
 
     async def _resolve_game_context(self, game_id: str) -> tuple[str, GameContext]:
         safe_id = validate_game_id(game_id)
@@ -263,7 +266,12 @@ class EntityService:
                 entity_id=safe_entity_id,
             )
 
-        return await ctx.run_write(_update)
+        should_refresh_assets = bool({"name", "aliases"} & payload.model_fields_set)
+        detail = await ctx.run_write(_update)
+        if should_refresh_assets and self._vector_service is not None and detail.assets:
+            bound_ids = list(dict.fromkeys(a.assetId for a in detail.assets))
+            await self._vector_service.sync_assets(safe_game_id, bound_ids, strict=False)
+        return detail
 
     async def delete_entity(
         self,
@@ -274,7 +282,12 @@ class EntityService:
         safe_game_id, ctx = await self._resolve_game_context(game_id)
         safe_entity_id = validate_entity_id(entity_id)
 
-        def _delete(conn: sqlite3.Connection) -> DeleteResultResponse:
+        def _delete(conn: sqlite3.Connection) -> tuple[DeleteResultResponse, list[str]]:
+            bound_rows = conn.execute(
+                "SELECT DISTINCT asset_id FROM asset_entities WHERE entity_id = ?",
+                (safe_entity_id,),
+            ).fetchall()
+            bound_asset_ids = [str(r["asset_id"]) for r in bound_rows]
             cursor = conn.execute(
                 "DELETE FROM entities WHERE id = ?",
                 (safe_entity_id,),
@@ -285,9 +298,12 @@ class EntityService:
                     code="ENTITY_NOT_FOUND",
                     details={"gameId": safe_game_id, "entityId": safe_entity_id},
                 )
-            return DeleteResultResponse(deleted=True, id=safe_entity_id)
+            return DeleteResultResponse(deleted=True, id=safe_entity_id), bound_asset_ids
 
-        return await ctx.run_write(_delete)
+        result, bound_asset_ids = await ctx.run_write(_delete)
+        if bound_asset_ids and self._vector_service is not None:
+            await self._vector_service.sync_assets(safe_game_id, bound_asset_ids, strict=False)
+        return result
 
     async def create_relation(
         self,

@@ -23,7 +23,9 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  RotateCw,
   Save,
+  ScanEye,
   Star,
   Trash2,
   Unlink,
@@ -42,7 +44,9 @@ import {
   type AssetDetail,
   type AssetEntityBindingInput,
   type AssetEntityBindingItem,
+  type VectorSyncResult,
 } from '../api/assets'
+import { triggerVlmBatch } from '../api/jobs'
 import {
   ASSET_ROLE_LABELS,
   ENTITY_TYPE_CONFIG,
@@ -122,6 +126,13 @@ function AssetDrawerBody({
   const [mutatingBinding, setMutatingBinding] = useState(false)
   const [togglingGameCover, setTogglingGameCover] = useState(false)
   const [coverLoadingEntityId, setCoverLoadingEntityId] = useState<string | null>(null)
+  const [triggeringVlm, setTriggeringVlm] = useState(false)
+  const [lastVectorSync, setLastVectorSync] = useState<VectorSyncResult | null>(null)
+  const isDirtyRef = useRef(isDirty)
+
+  useEffect(() => {
+    isDirtyRef.current = isDirty
+  }, [isDirty])
 
   // Inline add-binding form state.
   const [newEntityId, setNewEntityId] = useState<string | null>(null)
@@ -204,6 +215,83 @@ function AssetDrawerBody({
     [availableTags],
   )
 
+  // Poll single asset status while it is actively queued or running VLM tagging.
+  const isAssetVlmActive = detail?.vlmStatus === 'queued' || detail?.vlmStatus === 'running'
+  useEffect(() => {
+    if (!isAssetVlmActive) return
+    let active = true
+    const timer = window.setInterval(() => {
+      getAsset(gameId, assetId)
+        .then((fresh) => {
+          if (!active) return
+          setDetail(fresh)
+          if (!isDirtyRef.current) {
+            syncFormFromDetail(fresh)
+          }
+          if (fresh.vlmStatus !== 'queued' && fresh.vlmStatus !== 'running') {
+            void onMutated()
+          }
+        })
+        .catch(() => {
+          // Non-fatal polling error; next tick will retry.
+        })
+    }, 1500)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [assetId, gameId, isAssetVlmActive, onMutated, syncFormFromDetail])
+
+  const handleTriggerSingleVlm = async () => {
+    if (!detail) return
+    setTriggeringVlm(true)
+    try {
+      const res = await triggerVlmBatch(gameId, {
+        assetIds: [detail.id],
+        force: true,
+      })
+      if (res.queuedCount > 0) {
+        message.success('已加入语义打标队列，完成后将自动刷新画面描述与向量')
+        setDetail((prev) =>
+          prev ? { ...prev, vlmStatus: 'queued', vlmError: null } : prev,
+        )
+        await onMutated()
+      } else {
+        message.info(res.message)
+      }
+    } catch (err: unknown) {
+      message.error(
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : '发起语义打标失败',
+      )
+    } finally {
+      setTriggeringVlm(false)
+    }
+  }
+
+  const reportVectorSyncFeedback = useCallback(
+    (sync: VectorSyncResult | null | undefined, baseSuccessText: string) => {
+      setLastVectorSync(sync ?? null)
+      if (!sync) {
+        message.success(baseSuccessText)
+        return
+      }
+      if (sync.status === 'synced') {
+        message.success(`${baseSuccessText}，并已即时更新以文搜图向量`)
+      } else if (sync.status === 'skipped') {
+        message.success(baseSuccessText)
+      } else if (sync.message) {
+        message.warning(sync.message)
+      } else {
+        message.warning(`${baseSuccessText}，但向量同步未完成`)
+      }
+    },
+    [message],
+  )
+
   const handleSaveMeta = useCallback(async () => {
     if (!detail) return
     let values: MetadataFormValues
@@ -225,7 +313,7 @@ function AssetDrawerBody({
       setDetail(updated)
       syncFormFromDetail(updated)
       onTitleChange(updated.originalName)
-      message.success('已保存素材信息')
+      reportVectorSyncFeedback(updated.vectorSync, '已保存素材信息')
       await onMutated()
     } catch (err: unknown) {
       setMetaError(
@@ -239,7 +327,16 @@ function AssetDrawerBody({
       setSavingMeta(false)
       onBusyChange(false)
     }
-  }, [detail, form, gameId, message, onBusyChange, onMutated, onTitleChange, syncFormFromDetail])
+  }, [
+    detail,
+    form,
+    gameId,
+    onBusyChange,
+    onMutated,
+    onTitleChange,
+    reportVectorSyncFeedback,
+    syncFormFromDetail,
+  ])
 
   const handleRequestDelete = useCallback(() => {
     if (!detail) return
@@ -305,7 +402,7 @@ function AssetDrawerBody({
     try {
       const updated = await replaceAssetEntities(gameId, detail.id, nextBindings)
       setDetail(updated)
-      message.success(successMsg)
+      reportVectorSyncFeedback(updated.vectorSync, successMsg)
       await onMutated()
     } catch (err: unknown) {
       setBindingError(
@@ -544,9 +641,44 @@ function AssetDrawerBody({
               <Text type="secondary" style={{ fontSize: 12 }}>
                 语义打标状态
               </Text>
-              <Tag variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
-                {VLM_STATUS_LABELS[detail.vlmStatus]}
-              </Tag>
+              <Space size={6} align="center">
+                <Tag
+                  variant="outlined"
+                  color={
+                    detail.vlmStatus === 'done'
+                      ? 'success'
+                      : detail.vlmStatus === 'error'
+                        ? 'error'
+                        : detail.vlmStatus === 'queued' || detail.vlmStatus === 'running'
+                          ? 'processing'
+                          : 'default'
+                  }
+                  style={{ marginInlineEnd: 0, fontSize: 11.5 }}
+                >
+                  {VLM_STATUS_LABELS[detail.vlmStatus]}
+                </Tag>
+                <Button
+                  size="small"
+                  loading={triggeringVlm || isAssetVlmActive}
+                  disabled={isAssetVlmActive}
+                  icon={
+                    detail.vlmStatus === 'error' || detail.vlmStatus === 'done' ? (
+                      <RotateCw size={12} strokeWidth={1.75} />
+                    ) : (
+                      <ScanEye size={12} strokeWidth={1.75} />
+                    )
+                  }
+                  onClick={() => void handleTriggerSingleVlm()}
+                >
+                  {detail.vlmStatus === 'error'
+                    ? '重试打标'
+                    : detail.vlmStatus === 'done'
+                      ? '重新打标'
+                      : isAssetVlmActive
+                        ? '处理中'
+                        : '语义打标'}
+                </Button>
+              </Space>
             </div>
             {detail.vlmError ? (
               <Alert
@@ -554,6 +686,16 @@ function AssetDrawerBody({
                 showIcon
                 title="最近一次打标报错"
                 description={detail.vlmError}
+                action={
+                  <Button
+                    size="small"
+                    loading={triggeringVlm}
+                    disabled={isAssetVlmActive}
+                    onClick={() => void handleTriggerSingleVlm()}
+                  >
+                    重试
+                  </Button>
+                }
               />
             ) : null}
             <div>
@@ -850,6 +992,25 @@ function AssetDrawerBody({
           />
         ) : null}
 
+        {lastVectorSync &&
+        ['unconfigured', 'dim_mismatch', 'error'].includes(lastVectorSync.status) &&
+        lastVectorSync.message ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            title="向量索引尚未同步"
+            description={lastVectorSync.message}
+            action={
+              lastVectorSync.status === 'unconfigured' ? (
+                <Button size="small" onClick={() => navigate('/settings')}>
+                  模型设置
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
+
         <Form
           form={form}
           layout="vertical"
@@ -886,7 +1047,7 @@ function AssetDrawerBody({
           <Form.Item
             name="vlmCaption"
             label="画面语义描述（VLM Caption）"
-            extra="记录画风、人物服饰外观、构图景别、天气光影与关键物件，便于手工核对与后续以文搜图。"
+            extra="记录画风、人物服饰外观、构图景别、天气光影与关键物件；保存后将即时重算本图的以文搜图向量。"
             rules={[{ max: 4000, message: '画面描述最多 4000 个字符' }]}
             style={{ marginBottom: 10 }}
           >
@@ -895,7 +1056,7 @@ function AssetDrawerBody({
               rows={5}
               maxLength={4000}
               showCount
-              placeholder="可在此手动补充或精修画面描述；待接入异步 VLM 队列后亦支持自动生成与二次修订。"
+              placeholder="可点击左侧「语义打标」自动生成画面描述，或直接在此手动补充与精修。"
             />
           </Form.Item>
         </Form>

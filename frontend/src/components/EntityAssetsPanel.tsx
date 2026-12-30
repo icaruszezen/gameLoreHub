@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import {
   App as AntdApp,
@@ -8,6 +8,7 @@ import {
   Modal,
   Select,
   Space,
+  Switch,
   Tag,
   Tooltip,
   Typography,
@@ -39,6 +40,7 @@ import {
   type EntityBoundAssetItem,
   type EntityDetail,
 } from '../api/entities'
+import { getModelSettings } from '../api/settings'
 import { EntityAssetPickerModal } from './EntityAssetPickerModal'
 
 const { Text } = Typography
@@ -66,7 +68,30 @@ export function EntityAssetsPanel({
   const [uploadRole, setUploadRole] = useState<AssetRole>(() =>
     getDefaultAssetRoleForEntityType(entity.type),
   )
+  const [autoVlm, setAutoVlm] = useState(false)
+  const [vlmConfigured, setVlmConfigured] = useState<boolean | null>(null)
   const [uploading, setUploading] = useState(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    getModelSettings(controller.signal)
+      .then((settings) => {
+        if (!active) return
+        setVlmConfigured(settings.vlm.isConfigured)
+        if (!settings.vlm.isConfigured) {
+          setAutoVlm(false)
+        }
+      })
+      .catch(() => {
+        if (!active) return
+        setVlmConfigured(null)
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [])
   const [pickerOpen, setPickerOpen] = useState(false)
   const [busyKey, setBusyKey] = useState<string | null>(null)
 
@@ -100,6 +125,7 @@ export function EntityAssetsPanel({
         files: batch,
         entityId: entity.id,
         assetRole: uploadRole,
+        autoVlm,
       })
 
       const addedDuplicateBindings = res.items.filter(
@@ -126,7 +152,20 @@ export function EntityAssetsPanel({
         } else if (res.createdCount === 0 && unchangedDuplicates > 0) {
           message.info(summaryText)
         } else {
-          message.success(summaryText)
+          message.success(
+            res.vlmJob
+              ? `${summaryText}，已加入后台 VLM 打标队列`
+              : summaryText,
+          )
+        }
+        if (res.vlmWarning) {
+          message.warning(res.vlmWarning)
+        } else if (
+          res.vectorSync &&
+          ['unconfigured', 'dim_mismatch', 'error'].includes(res.vectorSync.status) &&
+          res.vectorSync.message
+        ) {
+          message.warning(res.vectorSync.message)
         }
       }
 
@@ -288,6 +327,26 @@ export function EntityAssetsPanel({
             value={uploadRole}
             options={roleOptions}
             onChange={(val) => setUploadRole(val)}
+          />
+        </div>
+        <div className="glh-entity-upload-role-row">
+          <Tooltip
+            title={
+              vlmConfigured === false
+                ? '请先在「模型与系统设置」配置 VLM 模型'
+                : '上传完成后后台自动执行 VLM 视觉打标并入库向量'
+            }
+          >
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              上传后自动打标（VLM）
+            </Text>
+          </Tooltip>
+          <Switch
+            size="small"
+            checked={autoVlm}
+            disabled={uploading || vlmConfigured === false}
+            onChange={(checked) => setAutoVlm(checked)}
+            aria-label="实体抽屉上传后自动打标"
           />
         </div>
         <Upload.Dragger

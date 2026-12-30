@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router'
 import {
   Alert,
   Button,
@@ -6,6 +7,7 @@ import {
   Modal,
   Select,
   Space,
+  Switch,
   Tag,
   Typography,
   Upload,
@@ -33,6 +35,7 @@ import {
   type AssetRole,
   type EntityListItem,
 } from '../api/entities'
+import { getModelSettings } from '../api/settings'
 
 const { Text } = Typography
 
@@ -78,6 +81,7 @@ function AssetUploadModalInner({
   onClose,
   onUploaded,
 }: AssetUploadModalProps) {
+  const navigate = useNavigate()
   const [stagedFiles, setStagedFiles] = useState<UploadFile[]>([])
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(initialEntityId)
   const [selectedRole, setSelectedRole] = useState<AssetRole>(() => {
@@ -88,9 +92,33 @@ function AssetUploadModalInner({
   })
   const [note, setNote] = useState('')
   const [tags, setTags] = useState<string[]>([])
+  const [autoVlm, setAutoVlm] = useState(false)
+  const [vlmConfigured, setVlmConfigured] = useState<boolean | null>(null)
   const [uploading, setUploading] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [result, setResult] = useState<AssetUploadResponse | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    let active = true
+    getModelSettings(controller.signal)
+      .then((settings) => {
+        if (!active) return
+        setVlmConfigured(settings.vlm.isConfigured)
+        if (!settings.vlm.isConfigured) {
+          setAutoVlm(false)
+        }
+      })
+      .catch(() => {
+        if (!active) return
+        setVlmConfigured(null)
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [open])
 
   const entityOptions = useMemo(
     () =>
@@ -161,6 +189,7 @@ function AssetUploadModalInner({
         assetRole: selectedEntityId ? selectedRole : null,
         note: selectedEntityId ? note : '',
         tags,
+        autoVlm,
       })
       setResult(uploadRes)
       setStagedFiles([])
@@ -221,6 +250,25 @@ function AssetUploadModalInner({
               showIcon
               title={`本次共处理 ${result.totalCount} 张图片：新增 ${result.createdCount} 张，复用去重 ${result.duplicateCount} 张，失败 ${result.failedCount} 张`}
             />
+
+            {result.vlmJob ? (
+              <Alert
+                type="info"
+                showIcon
+                title={`已自动加入后台语义打标队列（共 ${result.vlmJob.total} 张）`}
+                description="关闭弹窗后可在画廊顶部实时查看打标进度，支持单张失败重试与随时取消。"
+              />
+            ) : null}
+
+            {result.vlmWarning ? (
+              <Alert type="warning" showIcon title={result.vlmWarning} />
+            ) : null}
+
+            {result.vectorSync &&
+            ['unconfigured', 'dim_mismatch', 'error'].includes(result.vectorSync.status) &&
+            result.vectorSync.message ? (
+              <Alert type="warning" showIcon title={result.vectorSync.message} />
+            ) : null}
 
             <div className="glh-upload-result-list">
               {result.items.map((item, idx) => (
@@ -444,6 +492,40 @@ function AssetUploadModalInner({
                     value={tags}
                     options={tagOptions}
                     onChange={(next) => setTags(next)}
+                  />
+                </div>
+
+                <div className="glh-upload-vlm-row">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <Text strong style={{ fontSize: 13, display: 'block' }}>
+                      上传后自动语义打标（VLM）
+                    </Text>
+                    <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+                      {vlmConfigured === false ? (
+                        <>
+                          尚未配置 VLM 视觉理解模型，
+                          <Button
+                            type="link"
+                            size="small"
+                            style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                            onClick={() => {
+                              handleClose()
+                              navigate('/settings')
+                            }}
+                          >
+                            前往模型设置
+                          </Button>
+                        </>
+                      ) : (
+                        '后台并发生成画面描述与建议标签并写入以文搜图向量（仅对新上传或未打标/失败素材入队）。'
+                      )}
+                    </Text>
+                  </div>
+                  <Switch
+                    checked={autoVlm}
+                    disabled={uploading || vlmConfigured === false}
+                    onChange={(checked) => setAutoVlm(checked)}
+                    aria-label="上传后自动语义打标"
                   />
                 </div>
               </Space>

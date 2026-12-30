@@ -6,6 +6,7 @@ import {
   batchBindAssetEntities,
   batchUpdateAssetTags,
   getDefaultAssetRoleForEntityType,
+  type VectorSyncResult,
 } from '../api/assets'
 import {
   ASSET_ROLE_LABELS,
@@ -22,7 +23,11 @@ interface AssetBatchBindModalProps {
   assetIds: string[]
   entities: EntityListItem[]
   onClose: () => void
-  onSuccess: (summary: { addedBindingCount: number; skippedCount: number }) => Promise<void> | void
+  onSuccess: (summary: {
+    addedBindingCount: number
+    skippedCount: number
+    vectorSync?: VectorSyncResult | null
+  }) => Promise<void> | void
 }
 
 export function AssetBatchBindModal({
@@ -85,6 +90,7 @@ export function AssetBatchBindModal({
       await onSuccess({
         addedBindingCount: res.addedBindingCount,
         skippedCount: res.skippedCount,
+        vectorSync: res.vectorSync,
       })
       onClose()
     } catch (err: unknown) {
@@ -177,7 +183,10 @@ interface AssetBatchTagsModalProps {
   assetIds: string[]
   availableTags: string[]
   onClose: () => void
-  onSuccess: (updatedCount: number) => Promise<void> | void
+  onSuccess: (
+    updatedCount: number,
+    vectorSync?: VectorSyncResult | null,
+  ) => Promise<void> | void
 }
 
 export function AssetBatchTagsModal({
@@ -221,7 +230,7 @@ export function AssetBatchTagsModal({
       })
       setAddTags([])
       setRemoveTags([])
-      await onSuccess(res.updatedCount)
+      await onSuccess(res.updatedCount, res.vectorSync)
       onClose()
     } catch (err: unknown) {
       setErrorMsg(

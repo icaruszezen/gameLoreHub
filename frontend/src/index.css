@@ -1280,3 +1280,134 @@ body,
   padding-top: 10px;
   border-top: 1px solid var(--glh-border);
 }
+
+/* Async VLM Job Progress Banner & Semantic Search Styles */
+.glh-job-banner {
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--glh-border-strong);
+  background: var(--glh-surface);
+}
+
+.glh-job-banner-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.glh-job-banner-progress {
+  margin-top: 8px;
+}
+
+.glh-job-error-list {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--glh-border);
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.glh-job-error-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+.glh-job-error-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--glh-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.glh-job-error-link:hover {
+  color: var(--glh-accent);
+}
+
+.glh-upload-vlm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--glh-border);
+}
+
+.glh-semantic-hint-bar,
+.glh-semantic-result-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--glh-border);
+  background: var(--glh-surface);
+}
+
+.glh-asset-status-badges {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.glh-asset-stamp--score {
+  color: var(--glh-text);
+  font-weight: 600;
+  border-color: var(--glh-border-strong);
+}
+
+.glh-asset-stamp--error {
+  color: #cf1322;
+  border-color: rgba(207, 19, 34, 0.35);
+}
+
+[data-theme='dark'] .glh-asset-stamp--error {
+  color: #ff7875;
+  border-color: rgba(255, 120, 117, 0.38);
+}
+
+.glh-asset-caption-excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.55;
+  margin-top: 6px;
+}
+
+@keyframes glh-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.glh-spin {
+  animation: glh-spin 1.1s linear infinite;
+}

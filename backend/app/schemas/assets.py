@@ -12,6 +12,8 @@ from app.schemas.entities import (
     EntitySummaryResponse,
     VlmStatus,
 )
+from app.schemas.games import IndexStatus
+from app.schemas.jobs import JobResponse
 
 ASSET_ROLES: tuple[AssetRole, ...] = (
     "default_portrait",
@@ -36,6 +38,17 @@ MAX_TAGS_COUNT = 50
 MAX_TAG_LENGTH = 60
 MAX_BATCH_ASSET_IDS = 200
 UploadItemStatus = Literal["created", "duplicate", "failed"]
+VectorSyncStatus = Literal["synced", "skipped", "unconfigured", "dim_mismatch", "error"]
+
+
+class VectorSyncResponse(BaseModel):
+    """Non-silent status of incremental assets_vec vector synchronization after a mutation."""
+
+    status: VectorSyncStatus
+    message: str | None = None
+    code: str | None = None
+    indexedCount: int = 0
+    skippedCount: int = 0
 
 
 def normalize_tags(values: list[str]) -> list[str]:
@@ -270,6 +283,8 @@ class AssetItemResponse(BaseModel):
 class AssetDetailResponse(AssetItemResponse):
     """Full visual asset detail response."""
 
+    vectorSync: VectorSyncResponse | None = None
+
 
 class AssetListResponse(BaseModel):
     """Paginated response wrapper for GET /api/v1/games/{gameId}/assets."""
@@ -282,6 +297,11 @@ class AssetListResponse(BaseModel):
     unassignedCount: int
     vlmStatusCounts: dict[VlmStatus, int]
     availableTags: list[str]
+    indexedAssetCount: int = 0
+    indexableAssetCount: int = 0
+    indexStatus: IndexStatus = "uninitialized"
+    embeddingDim: int | None = None
+    globalEmbeddingDim: int | None = None
 
 
 class AssetUploadItemResult(BaseModel):
@@ -304,6 +324,10 @@ class AssetUploadResponse(BaseModel):
     createdCount: int
     duplicateCount: int
     failedCount: int
+    vlmJobId: str | None = None
+    vlmJob: JobResponse | None = None
+    vlmWarning: str | None = None
+    vectorSync: VectorSyncResponse | None = None
 
 
 class AssetBatchEntitiesResponse(BaseModel):
@@ -313,6 +337,7 @@ class AssetBatchEntitiesResponse(BaseModel):
     addedBindingCount: int
     skippedCount: int
     missingAssetIds: list[str] = Field(default_factory=list)
+    vectorSync: VectorSyncResponse | None = None
 
 
 class AssetBatchTagsResponse(BaseModel):
@@ -320,6 +345,7 @@ class AssetBatchTagsResponse(BaseModel):
 
     updatedCount: int
     missingAssetIds: list[str] = Field(default_factory=list)
+    vectorSync: VectorSyncResponse | None = None
 
 
 class AssetBatchDeleteResponse(BaseModel):
