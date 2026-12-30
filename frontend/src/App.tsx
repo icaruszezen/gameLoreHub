@@ -6,6 +6,7 @@ import { GamesProvider } from './context/GamesProvider'
 import { HeaderActionsProvider } from './context/HeaderActionsProvider'
 import { ThemeProvider } from './context/ThemeProvider'
 import { useThemeMode } from './context/themeContext'
+import { EntitiesPage } from './pages/EntitiesPage'
 import { GameModulePlaceholderPage } from './pages/GameModulePlaceholderPage'
 import { HomePage } from './pages/HomePage'
 import { NotFoundPage } from './pages/NotFoundPage'
@@ -36,7 +37,7 @@ function ThemedAppRoot() {
                   <Route path="/games/:gameId" element={<GameDefaultRedirect />} />
                   <Route
                     path="/games/:gameId/entities"
-                    element={<GameModulePlaceholderPage moduleKey="entities" />}
+                    element={<EntitiesPage />}
                   />
                   <Route
                     path="/games/:gameId/knowledge"

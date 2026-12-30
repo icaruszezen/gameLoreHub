@@ -17,8 +17,9 @@ from app.db.global_db import GlobalDatabase
 from app.errors import register_exception_handlers
 from app.logging import configure_logging
 from app.middleware import RequestContextMiddleware
-from app.routers import games, health
+from app.routers import entities, games, health
 from app.routers import settings as settings_router
+from app.services.entity_service import EntityService
 from app.services.game_service import GameService
 from app.services.model_probe import ModelProbeService
 from app.services.settings_service import SettingsService
@@ -47,6 +48,10 @@ def create_app(
         global_db=global_db,
         context_manager=context_manager,
         settings_service=settings_service,
+    )
+    entity_service = EntityService(
+        global_db=global_db,
+        context_manager=context_manager,
     )
 
     @asynccontextmanager
@@ -80,6 +85,7 @@ def create_app(
     application.state.settings_service = settings_service
     application.state.model_probe_service = model_probe_service
     application.state.game_service = game_service
+    application.state.entity_service = entity_service
 
     if active_settings.cors_origins:
         application.add_middleware(
@@ -97,6 +103,7 @@ def create_app(
     application.include_router(health.router)
     application.include_router(settings_router.router)
     application.include_router(games.router)
+    application.include_router(entities.router)
     register_spa_routes(application, active_settings.frontend_dist_dir)
 
     return application
