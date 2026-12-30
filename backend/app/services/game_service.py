@@ -1,0 +1,220 @@
+"""Game project lifecycle orchestration across global.db and GameContextManager."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from app.db.game_context import GameContextManager, validate_game_id
+from app.db.global_db import GameRecord, GlobalDatabase
+from app.db.sqlite_utils import utc_now_iso
+from app.errors import NotFoundError
+from app.schemas.games import (
+    DeleteResultResponse,
+    GameCreateRequest,
+    GameListResponse,
+    GameResponse,
+    GameStatsResponse,
+    GameUpdateRequest,
+    IndexStatus,
+)
+from app.services.settings_service import SettingsService
+
+logger = logging.getLogger("gamelorehub.game_service")
+
+
+class GameService:
+    """Coordinates game project registry entries with physically isolated game storage."""
+
+    def __init__(
+        self,
+        *,
+        global_db: GlobalDatabase,
+        context_manager: GameContextManager,
+        settings_service: SettingsService,
+    ) -> None:
+        self._global_db = global_db
+        self._context_manager = context_manager
+        self._settings_service = settings_service
+
+    async def list_games(self) -> GameListResponse:
+        """List all registered games along with per-game knowledge stats."""
+        records = await self._global_db.list_games()
+        raw_models = await self._settings_service.get_raw_models_config()
+        global_dim = raw_models.embedding.dimensions
+
+        items: list[GameResponse] = []
+        for record in records:
+            stats = await self._collect_game_stats(record.id, global_dim=global_dim)
+            items.append(self._to_response(record, stats))
+        return GameListResponse(items=items, total=len(items))
+
+    async def create_game(self, payload: GameCreateRequest) -> GameResponse:
+        """Create a new game registry record and initialize its isolated directory & DB."""
+        game_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        record = GameRecord(
+            id=game_id,
+            slug=payload.slug,
+            name=payload.name,
+            description=payload.description,
+            art_style_anchor=payload.artStyleAnchor,
+            cover_asset_id=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+        raw_models = await self._settings_service.get_raw_models_config()
+        global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model or None
+
+        # Register first so slug uniqueness conflicts fail cleanly before creating files.
+        await self._global_db.insert_game(record)
+        try:
+            await self._context_manager.create_game_storage(
+                game_id=game_id,
+                game_name=record.name,
+                embedding_model=global_model,
+                embedding_dim=global_dim,
+            )
+        except Exception:
+            await self._global_db.delete_game(game_id)
+            raise
+
+        stats = await self._collect_game_stats(game_id, global_dim=global_dim)
+        return self._to_response(record, stats)
+
+    async def get_game(self, game_id: str) -> GameResponse:
+        """Fetch a single game project and its per-game stats."""
+        safe_id = validate_game_id(game_id)
+        record = await self._global_db.get_game(safe_id)
+        if record is None:
+            raise NotFoundError(
+                f"未找到游戏项目：{safe_id}",
+                code="GAME_NOT_FOUND",
+                details={"gameId": safe_id},
+            )
+        raw_models = await self._settings_service.get_raw_models_config()
+        stats = await self._collect_game_stats(
+            safe_id,
+            global_dim=raw_models.embedding.dimensions,
+        )
+        return self._to_response(record, stats)
+
+    async def update_game(
+        self,
+        game_id: str,
+        payload: GameUpdateRequest,
+    ) -> GameResponse:
+        """Update game metadata in global.db and keep knowledge.db meta.game_name in sync."""
+        safe_id = validate_game_id(game_id)
+        updates: dict[str, Any] = {}
+        fields_set = payload.model_fields_set
+
+        if "name" in fields_set and payload.name is not None:
+            updates["name"] = payload.name
+        if "slug" in fields_set:
+            updates["slug"] = payload.slug
+        if "description" in fields_set and payload.description is not None:
+            updates["description"] = payload.description
+        if "artStyleAnchor" in fields_set and payload.artStyleAnchor is not None:
+            updates["art_style_anchor"] = payload.artStyleAnchor
+        if "coverAssetId" in fields_set:
+            updates["cover_asset_id"] = payload.coverAssetId
+
+        record = await self._global_db.update_game(safe_id, updates)
+        if record is None:
+            raise NotFoundError(
+                f"未找到游戏项目：{safe_id}",
+                code="GAME_NOT_FOUND",
+                details={"gameId": safe_id},
+            )
+
+        if "name" in updates and self._context_manager.storage_exists(safe_id):
+            try:
+                ctx = await self._context_manager.get_context(safe_id)
+                await ctx.update_game_name_meta(record.name)
+            except Exception as exc:
+                logger.warning("Failed to sync meta.game_name for game %s: %s", safe_id, exc)
+
+        raw_models = await self._settings_service.get_raw_models_config()
+        stats = await self._collect_game_stats(
+            safe_id,
+            global_dim=raw_models.embedding.dimensions,
+        )
+        return self._to_response(record, stats)
+
+    async def delete_game(self, game_id: str) -> DeleteResultResponse:
+        """Release all handles/tasks, remove data/games/<gameId>/, and unregister from global.db."""
+        safe_id = validate_game_id(game_id)
+        record = await self._global_db.get_game(safe_id)
+        if record is None:
+            raise NotFoundError(
+                f"未找到游戏项目：{safe_id}",
+                code="GAME_NOT_FOUND",
+                details={"gameId": safe_id},
+            )
+
+        # Delete storage first: if OS removal fails, registry stays visible for retry.
+        await self._context_manager.delete_game_storage(safe_id)
+        await self._global_db.delete_game(safe_id)
+        return DeleteResultResponse(deleted=True, id=safe_id)
+
+    async def _collect_game_stats(
+        self,
+        game_id: str,
+        *,
+        global_dim: int | None,
+    ) -> GameStatsResponse:
+        if not self._context_manager.storage_exists(game_id):
+            return GameStatsResponse(
+                storageReady=False,
+                indexStatus="missing",
+                globalEmbeddingDim=global_dim,
+            )
+
+        try:
+            ctx = await self._context_manager.get_context(game_id)
+            raw_stats = await ctx.read_stats()
+        except Exception as exc:
+            logger.warning("Degraded stats read for game %s: %s", game_id, exc)
+            return GameStatsResponse(
+                storageReady=False,
+                indexStatus="missing",
+                globalEmbeddingDim=global_dim,
+            )
+
+        index_status: IndexStatus
+        if raw_stats.embedding_dim is None or not raw_stats.vector_tables_ready:
+            index_status = "uninitialized"
+        elif global_dim is not None and raw_stats.embedding_dim != global_dim:
+            index_status = "dim_mismatch"
+        else:
+            index_status = "ready"
+
+        return GameStatsResponse(
+            entityCount=raw_stats.entity_count,
+            documentCount=raw_stats.document_count,
+            chunkCount=raw_stats.chunk_count,
+            assetCount=raw_stats.asset_count,
+            storageReady=True,
+            indexStatus=index_status,
+            embeddingModel=raw_stats.embedding_model,
+            embeddingDim=raw_stats.embedding_dim,
+            globalEmbeddingDim=global_dim,
+        )
+
+    @staticmethod
+    def _to_response(record: GameRecord, stats: GameStatsResponse) -> GameResponse:
+        return GameResponse(
+            id=record.id,
+            slug=record.slug,
+            name=record.name,
+            description=record.description,
+            artStyleAnchor=record.art_style_anchor,
+            coverAssetId=record.cover_asset_id,
+            createdAt=record.created_at,
+            updatedAt=record.updated_at,
+            stats=stats,
+        )
