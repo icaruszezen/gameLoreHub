@@ -1,23 +1,71 @@
 import { App as AntdApp, ConfigProvider } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
-import { BrowserRouter, Route, Routes } from 'react-router'
-import { RouteCheckPage } from './pages/RouteCheckPage'
-import { WorkspaceReadyPage } from './pages/WorkspaceReadyPage'
-import { lightEditorialTheme } from './theme/themeConfig'
+import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router'
+import { AppShell } from './components/AppShell'
+import { GamesProvider } from './context/GamesProvider'
+import { HeaderActionsProvider } from './context/HeaderActionsProvider'
+import { ThemeProvider } from './context/ThemeProvider'
+import { useThemeMode } from './context/themeContext'
+import { GameModulePlaceholderPage } from './pages/GameModulePlaceholderPage'
+import { HomePage } from './pages/HomePage'
+import { NotFoundPage } from './pages/NotFoundPage'
+import { SettingsPage } from './pages/SettingsPage'
+import { getEditorialTheme } from './theme/themeConfig'
 
-export function App() {
+function GameDefaultRedirect() {
+  const { gameId } = useParams<{ gameId: string }>()
+  if (!gameId) {
+    return <Navigate to="/" replace />
+  }
+  return <Navigate to={`/games/${encodeURIComponent(gameId)}/entities`} replace />
+}
+
+function ThemedAppRoot() {
+  const { mode } = useThemeMode()
+
   return (
-    <ConfigProvider locale={zhCN} theme={lightEditorialTheme}>
+    <ConfigProvider locale={zhCN} theme={getEditorialTheme(mode)}>
       <AntdApp>
         <BrowserRouter>
-          <Routes>
-            <Route path="/" element={<WorkspaceReadyPage />} />
-            <Route path="/system/status" element={<RouteCheckPage />} />
-            <Route path="*" element={<RouteCheckPage />} />
-          </Routes>
+          <GamesProvider>
+            <HeaderActionsProvider>
+              <Routes>
+                <Route element={<AppShell />}>
+                  <Route path="/" element={<HomePage />} />
+                  <Route path="/settings" element={<SettingsPage />} />
+                  <Route path="/games/:gameId" element={<GameDefaultRedirect />} />
+                  <Route
+                    path="/games/:gameId/entities"
+                    element={<GameModulePlaceholderPage moduleKey="entities" />}
+                  />
+                  <Route
+                    path="/games/:gameId/knowledge"
+                    element={<GameModulePlaceholderPage moduleKey="knowledge" />}
+                  />
+                  <Route
+                    path="/games/:gameId/assets"
+                    element={<GameModulePlaceholderPage moduleKey="assets" />}
+                  />
+                  <Route
+                    path="/games/:gameId/search"
+                    element={<GameModulePlaceholderPage moduleKey="search" />}
+                  />
+                  <Route path="*" element={<NotFoundPage />} />
+                </Route>
+              </Routes>
+            </HeaderActionsProvider>
+          </GamesProvider>
         </BrowserRouter>
       </AntdApp>
     </ConfigProvider>
+  )
+}
+
+export function App() {
+  return (
+    <ThemeProvider>
+      <ThemedAppRoot />
+    </ThemeProvider>
   )
 }
 

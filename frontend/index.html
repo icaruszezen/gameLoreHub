@@ -4,6 +4,19 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>GameLoreHub — 游戏世界观知识库与视觉素材平台</title>
+    <script>
+      ;(function () {
+        try {
+          var saved = window.localStorage.getItem('glh.theme')
+          var mode = saved === 'dark' ? 'dark' : 'light'
+          document.documentElement.setAttribute('data-theme', mode)
+          document.documentElement.style.colorScheme = mode
+        } catch (_err) {
+          document.documentElement.setAttribute('data-theme', 'light')
+          document.documentElement.style.colorScheme = 'light'
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

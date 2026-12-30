@@ -1,0 +1,1216 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  App as AntdApp,
+  Button,
+  Card,
+  Checkbox,
+  Col,
+  Descriptions,
+  Form,
+  Input,
+  InputNumber,
+  Row,
+  Select,
+  Skeleton,
+  Space,
+  Switch,
+  Tag,
+  Typography,
+} from 'antd'
+import {
+  AlertCircle,
+  CheckCircle2,
+  PlugZap,
+  RefreshCw,
+  Save,
+  Server,
+} from 'lucide-react'
+import { ApiError } from '../api/client'
+import { fetchHealth, type HealthResponse } from '../api/health'
+import {
+  getModelSettings,
+  testModelConnectivity,
+  updateModelSettings,
+  type ModelSettingsResponse,
+  type ModelTestConfigOverride,
+  type ModelTestResponse,
+  type ModelTestTarget,
+} from '../api/settings'
+import { useGames } from '../context/gamesContext'
+import { useHeaderActions } from '../context/headerActionsContext'
+
+const { Title, Paragraph, Text } = Typography
+
+interface ProviderPreset {
+  label: string
+  value: string
+}
+
+const OPENAI_COMPAT_PRESETS: ProviderPreset[] = [
+  { label: 'OpenAI 官方（api.openai.com）', value: 'https://api.openai.com/v1' },
+  {
+    label: '硅基流动 SiliconFlow（api.siliconflow.cn）',
+    value: 'https://api.siliconflow.cn/v1',
+  },
+  {
+    label: '阿里云百炼 DashScope 兼容模式',
+    value: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  },
+  { label: '本地 Ollama（127.0.0.1:11434）', value: 'http://127.0.0.1:11434/v1' },
+  { label: '本地 vLLM（127.0.0.1:8000）', value: 'http://127.0.0.1:8000/v1' },
+]
+
+const RERANK_PRESETS: ProviderPreset[] = [
+  {
+    label: '硅基流动 SiliconFlow Rerank',
+    value: 'https://api.siliconflow.cn/v1',
+  },
+  {
+    label: '阿里云百炼 DashScope text-rerank',
+    value:
+      'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+  },
+  {
+    label: '本地兼容 Rerank 服务（127.0.0.1:8001）',
+    value: 'http://127.0.0.1:8001/v1',
+  },
+]
+
+interface EmbeddingFormValues {
+  baseUrl: string
+  apiKey?: string
+  model: string
+  dimensions?: number | null
+}
+
+interface VlmFormValues {
+  baseUrl: string
+  apiKey?: string
+  model: string
+  concurrency: number
+}
+
+interface RerankFormValues {
+  enabled: boolean
+  baseUrl: string
+  apiKey?: string
+  model: string
+}
+
+function validateOptionalHttpUrl(_: unknown, rawValue?: string): Promise<void> {
+  const cleaned = rawValue?.trim() ?? ''
+  if (!cleaned) {
+    return Promise.resolve()
+  }
+  try {
+    const parsed = new URL(cleaned)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return Promise.resolve()
+    }
+  } catch {
+    // Fall through to rejection below.
+  }
+  return Promise.reject(
+    new Error('接口地址必须是以 http:// 或 https:// 开头的合法 URL'),
+  )
+}
+
+function resolveApiKeyInput(
+  rawInput: string | undefined,
+  clearExisting: boolean,
+): string | undefined {
+  const trimmed = rawInput?.trim() ?? ''
+  if (trimmed.length > 0) {
+    return trimmed
+  }
+  if (clearExisting) {
+    return ''
+  }
+  return undefined
+}
+
+function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '尚未保存'
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return iso
+  return parsed.toLocaleString('zh-CN', { hour12: false })
+}
+
+interface ProbeResultAlertProps {
+  result: ModelTestResponse | null
+  currentDimensions?: number | null
+  onApplyDetectedDimensions?: (dim: number) => void
+  autoFilledDim?: boolean
+}
+
+function ProbeResultAlert({
+  result,
+  currentDimensions,
+  onApplyDetectedDimensions,
+  autoFilledDim,
+}: ProbeResultAlertProps) {
+  if (!result) return null
+
+  const showApplyButton =
+    result.ok &&
+    result.target === 'embedding' &&
+    result.detectedDimensions !== null &&
+    onApplyDetectedDimensions !== undefined &&
+    currentDimensions !== result.detectedDimensions
+
+  return (
+    <Alert
+      type={result.ok ? 'success' : 'error'}
+      showIcon
+      style={{ marginTop: 14 }}
+      title={
+        <Space size={8} wrap>
+          <span>{result.ok ? '连通性探测通过' : '连通性探测失败'}</span>
+          <Tag variant="outlined" className="glh-mono" style={{ marginInlineEnd: 0 }}>
+            {result.latencyMs} ms
+          </Tag>
+          {result.detectedDimensions !== null ? (
+            <Tag color="success" style={{ marginInlineEnd: 0 }}>
+              实测维度 {result.detectedDimensions}
+            </Tag>
+          ) : null}
+        </Space>
+      }
+      description={
+        <Space orientation="vertical" size={4} style={{ width: '100%' }}>
+          <Text>{result.message}</Text>
+          {autoFilledDim && result.detectedDimensions !== null ? (
+            <Text type="secondary" style={{ fontSize: 12.5 }}>
+              已自动将实测维度 {result.detectedDimensions} 填入上方「向量维度」字段，点击「保存 Embedding 配置」后生效。
+            </Text>
+          ) : null}
+          <Text type="secondary" className="glh-mono" style={{ fontSize: 12 }}>
+            请求地址：{result.endpoint}
+            {result.errorCode ? ` · 错误码：${result.errorCode}` : ''}
+          </Text>
+        </Space>
+      }
+      action={
+        showApplyButton && result.detectedDimensions !== null ? (
+          <Button
+            size="small"
+            type="primary"
+            onClick={() => onApplyDetectedDimensions(result.detectedDimensions!)}
+          >
+            采用实测维度（{result.detectedDimensions}）
+          </Button>
+        ) : undefined
+      }
+    />
+  )
+}
+
+export function SettingsPage() {
+  const { message } = AntdApp.useApp()
+  const { refreshGames } = useGames()
+
+  const [embeddingForm] = Form.useForm<EmbeddingFormValues>()
+  const [vlmForm] = Form.useForm<VlmFormValues>()
+  const [rerankForm] = Form.useForm<RerankFormValues>()
+
+  const rerankEnabled = Form.useWatch('enabled', rerankForm) ?? false
+  const watchedEmbeddingDimensions = Form.useWatch('dimensions', embeddingForm)
+
+  const [settings, setSettings] = useState<ModelSettingsResponse | null>(null)
+  const [loadingSettings, setLoadingSettings] = useState(true)
+  const [loadError, setLoadError] = useState<ApiError | null>(null)
+
+  const [clearKeyFlags, setClearKeyFlags] = useState<Record<ModelTestTarget, boolean>>({
+    embedding: false,
+    vlm: false,
+    rerank: false,
+  })
+  const [savingTarget, setSavingTarget] = useState<ModelTestTarget | null>(null)
+  const [testingTarget, setTestingTarget] = useState<ModelTestTarget | null>(null)
+  const [probeResults, setProbeResults] = useState<
+    Record<ModelTestTarget, ModelTestResponse | null>
+  >({
+    embedding: null,
+    vlm: null,
+    rerank: null,
+  })
+  const [autoFilledEmbeddingDim, setAutoFilledEmbeddingDim] = useState(false)
+
+  const [health, setHealth] = useState<HealthResponse | null>(null)
+  const [healthLoading, setHealthLoading] = useState(true)
+  const [healthError, setHealthError] = useState<ApiError | null>(null)
+
+  const loadSettings = useCallback(async () => {
+    setLoadingSettings(true)
+    try {
+      const data = await getModelSettings()
+      setSettings(data)
+      setLoadError(null)
+      setClearKeyFlags({ embedding: false, vlm: false, rerank: false })
+    } catch (err: unknown) {
+      setLoadError(
+        err instanceof ApiError
+          ? err
+          : new ApiError({
+              status: 0,
+              code: 'UNKNOWN_ERROR',
+              message: err instanceof Error ? err.message : '加载模型配置失败',
+            }),
+      )
+    } finally {
+      setLoadingSettings(false)
+    }
+  }, [])
+
+  const embeddingSettings = settings?.embedding
+  const vlmSettings = settings?.vlm
+  const rerankSettings = settings?.rerank
+
+  useEffect(() => {
+    if (!embeddingSettings) return
+    embeddingForm.setFieldsValue({
+      baseUrl: embeddingSettings.baseUrl,
+      apiKey: '',
+      model: embeddingSettings.model,
+      dimensions: embeddingSettings.dimensions,
+    })
+  }, [embeddingSettings, embeddingForm])
+
+  useEffect(() => {
+    if (!vlmSettings) return
+    vlmForm.setFieldsValue({
+      baseUrl: vlmSettings.baseUrl,
+      apiKey: '',
+      model: vlmSettings.model,
+      concurrency: vlmSettings.concurrency,
+    })
+  }, [vlmSettings, vlmForm])
+
+  useEffect(() => {
+    if (!rerankSettings) return
+    rerankForm.setFieldsValue({
+      enabled: rerankSettings.enabled,
+      baseUrl: rerankSettings.baseUrl,
+      apiKey: '',
+      model: rerankSettings.model,
+    })
+  }, [rerankSettings, rerankForm])
+
+  const loadHealth = useCallback(async () => {
+    setHealthLoading(true)
+    try {
+      const data = await fetchHealth()
+      setHealth(data)
+      setHealthError(null)
+    } catch (err: unknown) {
+      setHealth(null)
+      setHealthError(
+        err instanceof ApiError
+          ? err
+          : new ApiError({
+              status: 0,
+              code: 'UNKNOWN_ERROR',
+              message: err instanceof Error ? err.message : '健康检查失败',
+            }),
+      )
+    } finally {
+      setHealthLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadSettings()
+    void loadHealth()
+  }, [loadSettings, loadHealth])
+
+  const headerActions = useMemo(
+    () => (
+      <Button
+        icon={<RefreshCw size={15} strokeWidth={1.75} />}
+        loading={loadingSettings}
+        onClick={() => {
+          void loadSettings()
+          void loadHealth()
+        }}
+      >
+        刷新配置
+      </Button>
+    ),
+    [loadingSettings, loadSettings, loadHealth],
+  )
+  useHeaderActions(headerActions)
+
+  const handleSaveEmbedding = async () => {
+    let values: EmbeddingFormValues
+    try {
+      values = await embeddingForm.validateFields()
+    } catch {
+      return
+    }
+
+    const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.embedding)
+    setSavingTarget('embedding')
+    try {
+      const updated = await updateModelSettings({
+        embedding: {
+          baseUrl: values.baseUrl.trim(),
+          model: values.model.trim(),
+          dimensions: values.dimensions ?? null,
+          ...(apiKey !== undefined ? { apiKey } : {}),
+        },
+      })
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              embedding: updated.embedding,
+              updatedAt: updated.updatedAt,
+            }
+          : updated,
+      )
+      setClearKeyFlags((prev) => ({ ...prev, embedding: false }))
+      setAutoFilledEmbeddingDim(false)
+      message.success('已保存 Embedding 向量模型配置')
+      // Refresh games so any dimension mismatch indicators update immediately.
+      void refreshGames()
+    } catch (err: unknown) {
+      message.error(
+        err instanceof ApiError ? err.message : '保存 Embedding 配置失败',
+      )
+    } finally {
+      setSavingTarget(null)
+    }
+  }
+
+  const handleSaveVlm = async () => {
+    let values: VlmFormValues
+    try {
+      values = await vlmForm.validateFields()
+    } catch {
+      return
+    }
+
+    const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.vlm)
+    setSavingTarget('vlm')
+    try {
+      const updated = await updateModelSettings({
+        vlm: {
+          baseUrl: values.baseUrl.trim(),
+          model: values.model.trim(),
+          concurrency: values.concurrency ?? 2,
+          ...(apiKey !== undefined ? { apiKey } : {}),
+        },
+      })
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              vlm: updated.vlm,
+              updatedAt: updated.updatedAt,
+            }
+          : updated,
+      )
+      setClearKeyFlags((prev) => ({ ...prev, vlm: false }))
+      message.success('已保存 VLM 视觉理解模型配置')
+    } catch (err: unknown) {
+      message.error(err instanceof ApiError ? err.message : '保存 VLM 配置失败')
+    } finally {
+      setSavingTarget(null)
+    }
+  }
+
+  const handleSaveRerank = async () => {
+    let values: RerankFormValues
+    try {
+      values = await rerankForm.validateFields()
+    } catch {
+      return
+    }
+
+    const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.rerank)
+    setSavingTarget('rerank')
+    try {
+      const updated = await updateModelSettings({
+        rerank: {
+          enabled: Boolean(values.enabled),
+          baseUrl: values.baseUrl?.trim() ?? '',
+          model: values.model?.trim() ?? '',
+          ...(apiKey !== undefined ? { apiKey } : {}),
+        },
+      })
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              rerank: updated.rerank,
+              updatedAt: updated.updatedAt,
+            }
+          : updated,
+      )
+      setClearKeyFlags((prev) => ({ ...prev, rerank: false }))
+      message.success('已保存 Rerank 重排模型配置')
+    } catch (err: unknown) {
+      message.error(err instanceof ApiError ? err.message : '保存 Rerank 配置失败')
+    } finally {
+      setSavingTarget(null)
+    }
+  }
+
+  const handleTestModel = async (target: ModelTestTarget) => {
+    let configOverride: ModelTestConfigOverride
+
+    if (target === 'embedding') {
+      try {
+        await embeddingForm.validateFields(['baseUrl', 'model', 'dimensions'])
+      } catch {
+        return
+      }
+      const values = embeddingForm.getFieldsValue()
+      const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.embedding)
+      configOverride = {
+        baseUrl: values.baseUrl?.trim() ?? '',
+        model: values.model?.trim() ?? '',
+        dimensions: values.dimensions ?? null,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }
+    } else if (target === 'vlm') {
+      try {
+        await vlmForm.validateFields(['baseUrl', 'model'])
+      } catch {
+        return
+      }
+      const values = vlmForm.getFieldsValue()
+      const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.vlm)
+      configOverride = {
+        baseUrl: values.baseUrl?.trim() ?? '',
+        model: values.model?.trim() ?? '',
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }
+    } else {
+      const values = rerankForm.getFieldsValue()
+      if (!values.baseUrl?.trim() || !values.model?.trim()) {
+        message.warning('测试 Rerank 连接前请先填写接口地址（baseUrl）和模型名称')
+        return
+      }
+      try {
+        await rerankForm.validateFields(['baseUrl'])
+      } catch {
+        return
+      }
+      const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.rerank)
+      configOverride = {
+        baseUrl: values.baseUrl.trim(),
+        model: values.model.trim(),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      }
+    }
+
+    setTestingTarget(target)
+    if (target === 'embedding') {
+      setAutoFilledEmbeddingDim(false)
+    }
+
+    try {
+      const result = await testModelConnectivity({
+        target,
+        config: configOverride,
+      })
+      setProbeResults((prev) => ({ ...prev, [target]: result }))
+
+      if (result.ok) {
+        if (
+          target === 'embedding' &&
+          result.detectedDimensions !== null &&
+          embeddingForm.getFieldValue('dimensions') == null
+        ) {
+          embeddingForm.setFieldValue('dimensions', result.detectedDimensions)
+          setAutoFilledEmbeddingDim(true)
+        }
+        message.success(result.message)
+      } else {
+        message.error(result.message)
+      }
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof ApiError ? err.message : '模型连通性测试请求失败'
+      setProbeResults((prev) => ({
+        ...prev,
+        [target]: {
+          target,
+          ok: false,
+          latencyMs: 0,
+          message: errMsg,
+          model: configOverride.model ?? '',
+          endpoint: configOverride.baseUrl ?? '',
+          detectedDimensions: null,
+          upstreamStatus: err instanceof ApiError ? err.status : null,
+          errorCode: err instanceof ApiError ? err.code : 'TEST_ERROR',
+        },
+      }))
+      message.error(errMsg)
+    } finally {
+      setTestingTarget(null)
+    }
+  }
+
+  return (
+    <div className="glh-page-container--narrow">
+      <div className="glh-page-head">
+        <div>
+          <Title level={3} style={{ marginTop: 0, marginBottom: 4 }}>
+            模型与系统设置
+          </Title>
+          <Paragraph className="glh-prose" style={{ marginBottom: 0 }}>
+            统一配置跨游戏共享的 OpenAI 兼容模型接口（支持云端服务商及本地 Ollama / vLLM），配置存储于{' '}
+            <Text code>data/global.db</Text>。
+            {settings?.updatedAt ? (
+              <Text type="secondary" style={{ marginLeft: 8, fontSize: 12.5 }}>
+                最近更新：{formatDateTime(settings.updatedAt)}
+              </Text>
+            ) : null}
+          </Paragraph>
+        </div>
+      </div>
+
+      {loadError ? (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 20 }}
+          title={`加载模型配置失败（${loadError.code}）`}
+          description={loadError.message}
+          action={
+            <Button size="small" onClick={() => void loadSettings()}>
+              重试
+            </Button>
+          }
+        />
+      ) : null}
+
+      <Space orientation="vertical" size={20} style={{ width: '100%' }}>
+        {loadingSettings && !settings ? (
+          <Card className="glh-card">
+            <Skeleton active paragraph={{ rows: 6 }} />
+          </Card>
+        ) : settings ? (
+          <>
+            {/* 1. Embedding Card */}
+            <Card
+              className="glh-card"
+              title="Embedding 向量模型（必填）"
+              extra={
+                settings?.embedding.isConfigured ? (
+                  <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                    已配置
+                    {settings.embedding.dimensions
+                      ? ` · ${settings.embedding.dimensions} 维`
+                      : ''}
+                  </Tag>
+                ) : (
+                  <Tag style={{ marginInlineEnd: 0 }}>未配置</Tag>
+                )
+              }
+            >
+              <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
+                用于剧情切片与视觉素材语义描述的向量化写入与检索。支持先点击「测试连接」自动探测实测维度，再保存落盘。
+              </Paragraph>
+
+              <Form
+                form={embeddingForm}
+                layout="vertical"
+                requiredMark="optional"
+              >
+                <Form.Item label="快捷填入常见兼容端点（可选）">
+                  <Select
+                    allowClear
+                    placeholder="选择服务商自动填充下方 Base URL，仍可自由修改"
+                    options={OPENAI_COMPAT_PRESETS}
+                    onChange={(val?: string) => {
+                      if (val) {
+                        embeddingForm.setFieldValue('baseUrl', val)
+                      }
+                    }}
+                  />
+                </Form.Item>
+
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="baseUrl"
+                      label="接口地址（Base URL）"
+                      rules={[
+                        { required: true, whitespace: true, message: '请填写 Base URL' },
+                        { validator: validateOptionalHttpUrl },
+                      ]}
+                    >
+                      <Input
+                        placeholder="https://api.openai.com/v1"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="model"
+                      label="模型名称（Model）"
+                      rules={[
+                        { required: true, whitespace: true, message: '请填写模型名称' },
+                      ]}
+                    >
+                      <Input
+                        placeholder="例如：text-embedding-3-small / BAAI/bge-m3"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="apiKey"
+                      label="API Key"
+                      extra={
+                        settings?.embedding.hasApiKey ? (
+                          <Space size={12} wrap style={{ marginTop: 4 }}>
+                            <Text type="secondary" style={{ fontSize: 12.5 }}>
+                              当前已保存密钥：
+                              <Text code>{settings.embedding.apiKeyMasked}</Text>
+                              （留空则保持不变）
+                            </Text>
+                            <Checkbox
+                              checked={clearKeyFlags.embedding}
+                              onChange={(e) => {
+                                const checked = e.target.checked
+                                setClearKeyFlags((prev) => ({
+                                  ...prev,
+                                  embedding: checked,
+                                }))
+                                if (checked) {
+                                  embeddingForm.setFieldValue('apiKey', '')
+                                }
+                              }}
+                            >
+                              清空已保存密钥
+                            </Checkbox>
+                          </Space>
+                        ) : (
+                          '本地 Ollama / vLLM 如未启用鉴权可留空。'
+                        )
+                      }
+                    >
+                      <Input.Password
+                        placeholder={
+                          settings?.embedding.hasApiKey
+                            ? `已保存：${settings.embedding.apiKeyMasked}（输入新密钥可覆盖）`
+                            : 'sk-...'
+                        }
+                        autoComplete="off"
+                        onChange={(e) => {
+                          if (e.target.value.trim().length > 0 && clearKeyFlags.embedding) {
+                            setClearKeyFlags((prev) => ({ ...prev, embedding: false }))
+                          }
+                        }}
+                      />
+                    </Form.Item>
+                  </Col>
+
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="dimensions"
+                      label="向量维度（Dimensions，可选）"
+                      extra="留空时点击「测试连接」将自动探测并回填。"
+                      rules={[
+                        {
+                          type: 'number',
+                          min: 1,
+                          max: 65536,
+                          message: '维度需在 1 ~ 65536 之间',
+                        },
+                      ]}
+                    >
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={65536}
+                        precision={0}
+                        placeholder="例如：1536 或 1024"
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Space size={10} wrap>
+                  <Button
+                    icon={<PlugZap size={15} strokeWidth={1.75} />}
+                    loading={testingTarget === 'embedding'}
+                    onClick={() => void handleTestModel('embedding')}
+                  >
+                    测试连接与维度探测
+                  </Button>
+                  <Button
+                    type="primary"
+                    icon={<Save size={15} strokeWidth={1.75} />}
+                    loading={savingTarget === 'embedding'}
+                    onClick={() => void handleSaveEmbedding()}
+                  >
+                    保存 Embedding 配置
+                  </Button>
+                </Space>
+
+                <ProbeResultAlert
+                  result={probeResults.embedding}
+                  currentDimensions={watchedEmbeddingDimensions}
+                  autoFilledDim={autoFilledEmbeddingDim}
+                  onApplyDetectedDimensions={(dim) => {
+                    embeddingForm.setFieldValue('dimensions', dim)
+                    setAutoFilledEmbeddingDim(false)
+                    message.info(`已填入实测维度 ${dim}，请点击「保存 Embedding 配置」生效`)
+                  }}
+                />
+              </Form>
+            </Card>
+
+            {/* 2. VLM Card */}
+            <Card
+              className="glh-card"
+              title="VLM 视觉理解模型（必填）"
+              extra={
+                settings?.vlm.isConfigured ? (
+                  <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                    已配置 · 并发 {settings.vlm.concurrency}
+                  </Tag>
+                ) : (
+                  <Tag style={{ marginInlineEnd: 0 }}>未配置</Tag>
+                )
+              }
+            >
+              <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
+                用于对游戏立绘、场景原画与过场截图进行异步语义打标（提取画风、人物特征、光影与构图）。测试连接会发送一张最小 PNG 验证多模态图像输入支持。
+              </Paragraph>
+
+              <Form form={vlmForm} layout="vertical" requiredMark="optional">
+                <Form.Item label="快捷填入常见兼容端点（可选）">
+                  <Select
+                    allowClear
+                    placeholder="选择服务商自动填充下方 Base URL，仍可自由修改"
+                    options={OPENAI_COMPAT_PRESETS}
+                    onChange={(val?: string) => {
+                      if (val) {
+                        vlmForm.setFieldValue('baseUrl', val)
+                      }
+                    }}
+                  />
+                </Form.Item>
+
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="baseUrl"
+                      label="接口地址（Base URL）"
+                      rules={[
+                        { required: true, whitespace: true, message: '请填写 Base URL' },
+                        { validator: validateOptionalHttpUrl },
+                      ]}
+                    >
+                      <Input
+                        placeholder="https://api.openai.com/v1"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="model"
+                      label="模型名称（Model）"
+                      rules={[
+                        { required: true, whitespace: true, message: '请填写模型名称' },
+                      ]}
+                    >
+                      <Input
+                        placeholder="例如：gpt-4o-mini / Qwen/Qwen2.5-VL-72B-Instruct"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="apiKey"
+                      label="API Key"
+                      extra={
+                        settings?.vlm.hasApiKey ? (
+                          <Space size={12} wrap style={{ marginTop: 4 }}>
+                            <Text type="secondary" style={{ fontSize: 12.5 }}>
+                              当前已保存密钥：
+                              <Text code>{settings.vlm.apiKeyMasked}</Text>
+                              （留空则保持不变）
+                            </Text>
+                            <Checkbox
+                              checked={clearKeyFlags.vlm}
+                              onChange={(e) => {
+                                const checked = e.target.checked
+                                setClearKeyFlags((prev) => ({ ...prev, vlm: checked }))
+                                if (checked) {
+                                  vlmForm.setFieldValue('apiKey', '')
+                                }
+                              }}
+                            >
+                              清空已保存密钥
+                            </Checkbox>
+                          </Space>
+                        ) : (
+                          '本地 Ollama / vLLM 如未启用鉴权可留空。'
+                        )
+                      }
+                    >
+                      <Input.Password
+                        placeholder={
+                          settings?.vlm.hasApiKey
+                            ? `已保存：${settings.vlm.apiKeyMasked}（输入新密钥可覆盖）`
+                            : 'sk-...'
+                        }
+                        autoComplete="off"
+                        onChange={(e) => {
+                          if (e.target.value.trim().length > 0 && clearKeyFlags.vlm) {
+                            setClearKeyFlags((prev) => ({ ...prev, vlm: false }))
+                          }
+                        }}
+                      />
+                    </Form.Item>
+                  </Col>
+
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="concurrency"
+                      label="异步打标并发数（1 ~ 16）"
+                      extra="默认 2，请根据上游限流额度或本地显存调整。"
+                      rules={[
+                        { required: true, message: '请设置并发数' },
+                        {
+                          type: 'number',
+                          min: 1,
+                          max: 16,
+                          message: '并发数需在 1 ~ 16 之间',
+                        },
+                      ]}
+                    >
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={16}
+                        precision={0}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Space size={10} wrap>
+                  <Button
+                    icon={<PlugZap size={15} strokeWidth={1.75} />}
+                    loading={testingTarget === 'vlm'}
+                    onClick={() => void handleTestModel('vlm')}
+                  >
+                    测试多模态连接
+                  </Button>
+                  <Button
+                    type="primary"
+                    icon={<Save size={15} strokeWidth={1.75} />}
+                    loading={savingTarget === 'vlm'}
+                    onClick={() => void handleSaveVlm()}
+                  >
+                    保存 VLM 配置
+                  </Button>
+                </Space>
+
+                <ProbeResultAlert result={probeResults.vlm} />
+              </Form>
+            </Card>
+
+            {/* 3. Rerank Card */}
+            <Card
+              className="glh-card"
+              title="Rerank 重排模型（可选）"
+              extra={
+                <Space size={10} align="center">
+                  <Tag
+                    color={
+                      rerankEnabled
+                        ? settings?.rerank.isConfigured
+                          ? 'success'
+                          : 'warning'
+                        : undefined
+                    }
+                    style={{ marginInlineEnd: 0 }}
+                  >
+                    {rerankEnabled
+                      ? settings?.rerank.isConfigured
+                        ? '已启用'
+                        : '待完善配置'
+                      : '已关闭'}
+                  </Tag>
+                  <Switch
+                    checked={rerankEnabled}
+                    checkedChildren="启用"
+                    unCheckedChildren="关闭"
+                    aria-label="启用 Rerank 重排模型"
+                    onChange={(checked) => {
+                      rerankForm.setFieldValue('enabled', checked)
+                      if (!checked) {
+                        rerankForm.setFields([
+                          { name: 'baseUrl', errors: [] },
+                          { name: 'model', errors: [] },
+                        ])
+                      }
+                    }}
+                  />
+                </Space>
+              }
+            >
+              <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
+                启用后，文本混合检索会在 FTS5 + 向量 RRF 融合后的 Top-20 候选切片上追加语义精排，提升长剧情问句的命中精度。
+              </Paragraph>
+
+              <Form form={rerankForm} layout="vertical" requiredMark="optional">
+                <Form.Item name="enabled" valuePropName="checked" hidden>
+                  <Switch />
+                </Form.Item>
+
+                <Form.Item label="快捷填入常见兼容端点（可选）">
+                  <Select
+                    allowClear
+                    placeholder="选择服务商自动填充下方 Base URL，仍可自由修改"
+                    options={RERANK_PRESETS}
+                    onChange={(val?: string) => {
+                      if (val) {
+                        rerankForm.setFieldValue('baseUrl', val)
+                      }
+                    }}
+                  />
+                </Form.Item>
+
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="baseUrl"
+                      label="接口地址（Base URL）"
+                      rules={[
+                        {
+                          required: rerankEnabled,
+                          whitespace: true,
+                          message: '启用 Rerank 时必须填写 Base URL',
+                        },
+                        { validator: validateOptionalHttpUrl },
+                      ]}
+                    >
+                      <Input
+                        placeholder="https://api.siliconflow.cn/v1"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="model"
+                      label="模型名称（Model）"
+                      rules={[
+                        {
+                          required: rerankEnabled,
+                          whitespace: true,
+                          message: '启用 Rerank 时必须填写模型名称',
+                        },
+                      ]}
+                    >
+                      <Input
+                        placeholder="例如：BAAI/bge-reranker-v2-m3"
+                        className="glh-mono"
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+
+                <Form.Item
+                  name="apiKey"
+                  label="API Key"
+                  extra={
+                    settings?.rerank.hasApiKey ? (
+                      <Space size={12} wrap style={{ marginTop: 4 }}>
+                        <Text type="secondary" style={{ fontSize: 12.5 }}>
+                          当前已保存密钥：
+                          <Text code>{settings.rerank.apiKeyMasked}</Text>
+                          （留空则保持不变）
+                        </Text>
+                        <Checkbox
+                          checked={clearKeyFlags.rerank}
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setClearKeyFlags((prev) => ({
+                              ...prev,
+                              rerank: checked,
+                            }))
+                            if (checked) {
+                              rerankForm.setFieldValue('apiKey', '')
+                            }
+                          }}
+                        >
+                          清空已保存密钥
+                        </Checkbox>
+                      </Space>
+                    ) : (
+                      '如使用无需鉴权的本地重排服务可留空。'
+                    )
+                  }
+                >
+                  <Input.Password
+                    placeholder={
+                      settings?.rerank.hasApiKey
+                        ? `已保存：${settings.rerank.apiKeyMasked}（输入新密钥可覆盖）`
+                        : 'sk-...'
+                    }
+                    autoComplete="off"
+                    onChange={(e) => {
+                      if (e.target.value.trim().length > 0 && clearKeyFlags.rerank) {
+                        setClearKeyFlags((prev) => ({ ...prev, rerank: false }))
+                      }
+                    }}
+                  />
+                </Form.Item>
+
+                <Space size={10} wrap>
+                  <Button
+                    icon={<PlugZap size={15} strokeWidth={1.75} />}
+                    loading={testingTarget === 'rerank'}
+                    onClick={() => void handleTestModel('rerank')}
+                  >
+                    测试重排连接
+                  </Button>
+                  <Button
+                    type="primary"
+                    icon={<Save size={15} strokeWidth={1.75} />}
+                    loading={savingTarget === 'rerank'}
+                    onClick={() => void handleSaveRerank()}
+                  >
+                    保存 Rerank 配置
+                  </Button>
+                </Space>
+
+                <ProbeResultAlert result={probeResults.rerank} />
+              </Form>
+            </Card>
+          </>
+        ) : null}
+
+        {/* 4. Compact System Status Card */}
+        <Card
+          className="glh-card"
+          title={
+            <Space size={8} align="center">
+              <span className="glh-inline-icon">
+                <Server size={16} strokeWidth={1.75} />
+              </span>
+              <span>系统运行状态</span>
+            </Space>
+          }
+          extra={
+            <Space size={8}>
+              {health ? (
+                <Tag
+                  color="success"
+                  icon={
+                    <span className="glh-inline-icon" style={{ marginInlineEnd: 4 }}>
+                      <CheckCircle2 size={13} strokeWidth={1.75} />
+                    </span>
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  服务正常
+                </Tag>
+              ) : healthError ? (
+                <Tag
+                  color="error"
+                  icon={
+                    <span className="glh-inline-icon" style={{ marginInlineEnd: 4 }}>
+                      <AlertCircle size={13} strokeWidth={1.75} />
+                    </span>
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  连接异常
+                </Tag>
+              ) : (
+                <Tag style={{ marginInlineEnd: 0 }}>检测中</Tag>
+              )}
+              <Button
+                size="small"
+                icon={<RefreshCw size={13} strokeWidth={1.75} />}
+                loading={healthLoading}
+                onClick={() => void loadHealth()}
+              >
+                刷新
+              </Button>
+            </Space>
+          }
+        >
+          {healthError ? (
+            <Alert
+              type="error"
+              showIcon
+              title={`无法连接 /api/v1/health（${healthError.code}）`}
+              description={healthError.message}
+            />
+          ) : (
+            <Descriptions
+              bordered
+              size="small"
+              column={{ xs: 1, sm: 2 }}
+              items={[
+                {
+                  key: 'app',
+                  label: '应用服务',
+                  children: health ? `${health.app} v${health.version}` : '-',
+                },
+                {
+                  key: 'env',
+                  label: '运行环境',
+                  children: health?.environment ?? '-',
+                },
+                {
+                  key: 'dist',
+                  label: '单进程前端产物',
+                  children: health
+                    ? health.frontendDistReady
+                      ? '已就绪（frontend/dist）'
+                      : '未构建（开发代理模式）'
+                    : '-',
+                },
+                {
+                  key: 'endpoints',
+                  label: '接口挂载点',
+                  children: (
+                    <Space size={6}>
+                      <Text code>/api/v1</Text>
+                      <Text code>/mcp</Text>
+                    </Space>
+                  ),
+                },
+                {
+                  key: 'timestamp',
+                  label: '服务端时间 (UTC)',
+                  span: 2,
+                  children: (
+                    <Text code className="glh-mono">
+                      {health?.timestamp ?? '-'}
+                    </Text>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </Card>
+      </Space>
+    </div>
+  )
+}
