@@ -27,11 +27,74 @@
 
 ---
 
-## 物理目录结构（规划）
+## 快速开始
+
+### 前置依赖
+
+- Python 3.11+ 与 [`uv`](https://docs.astral.sh/uv/)
+- Node.js 20+ 与 [`pnpm`](https://pnpm.io/)
+
+### 1. 安装依赖与环境配置
+
+```bash
+# 可选：复制环境变量模板自定义端口或数据目录（默认后端 :8000，前端开发服 :5173）
+cp .env.example .env
+
+# 一次性安装前后端依赖
+make install
+```
+
+### 2. 开发模式（一条命令前后端热更新联调）
+
+```bash
+make dev
+# 等价于直接运行：python3 scripts/dev.py
+```
+
+- 前端开发地址：`http://127.0.0.1:5173`（Vite 自动代理 `/api` 与 `/mcp` 至后端 `:8000`）
+- 后端健康检查：`http://127.0.0.1:8000/api/v1/health`
+
+如需分终端单独启动：
+
+```bash
+# 终端 1：后端热重载
+cd backend && uv run python -m app --reload
+
+# 终端 2：前端开发服务
+cd frontend && pnpm dev
+```
+
+### 3. 单进程生产构建与运行
+
+```bash
+# 构建前端静态产物至 frontend/dist/
+make build
+
+# 启动单进程 FastAPI（同时托管前端页面、SPA 路由回退与 /api/v1 接口）
+make start
+```
+
+启动后直接访问 `http://127.0.0.1:8000` 即可打开完整界面，访问 `http://127.0.0.1:8000/api/v1/health` 可查看服务状态。
+
+### 4. 代码检查与测试
+
+```bash
+make lint    # ruff + eslint
+make test    # pytest + TypeScript 类型检查
+make check   # lint + test + 前端生产构建
+```
+
+---
+
+## 目录结构
 
 ```text
 gameLoreHub/
 ├── AGENTS.md                   # AI 协作总入口
+├── Makefile                    # 常用安装、开发、构建与检查入口
+├── .env.example                # 运行时环境变量示例
+├── scripts/
+│   └── dev.py                  # 单命令前后端联调启动脚本
 ├── agents/                     # 架构、数据模型、UI 规范、接口契约与开发计划
 │   ├── architecture.md
 │   ├── dataModelAndRag.md
@@ -39,6 +102,9 @@ gameLoreHub/
 │   ├── apiAndMcpContract.md
 │   └── developmentPlan.md
 ├── backend/                    # FastAPI 服务、RAG 引擎、VLM 队列与 FastMCP
+│   ├── pyproject.toml
+│   ├── app/                    # main / config / logging / errors / routers / services / db / workers / mcp
+│   └── tests/
 ├── frontend/                   # React 19 + Vite + Ant Design 6 前端应用
 └── data/                       # 运行时本地数据（已 gitignore）
     ├── global.db               # 全局设置、模型配置与游戏注册表
