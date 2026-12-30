@@ -10,6 +10,7 @@ import { AssetsPage } from './pages/AssetsPage'
 import { EntitiesPage } from './pages/EntitiesPage'
 import { GameModulePlaceholderPage } from './pages/GameModulePlaceholderPage'
 import { HomePage } from './pages/HomePage'
+import { KnowledgePage } from './pages/KnowledgePage'
 import { NotFoundPage } from './pages/NotFoundPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { getEditorialTheme } from './theme/themeConfig'
@@ -42,7 +43,7 @@ function ThemedAppRoot() {
                   />
                   <Route
                     path="/games/:gameId/knowledge"
-                    element={<GameModulePlaceholderPage moduleKey="knowledge" />}
+                    element={<KnowledgePage />}
                   />
                   <Route
                     path="/games/:gameId/assets"

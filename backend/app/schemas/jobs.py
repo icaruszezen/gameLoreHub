@@ -41,6 +41,7 @@ class JobItemErrorResponse(BaseModel):
     """Structured per-item error entry recorded inside a job's error_log."""
 
     assetId: str | None = None
+    documentId: str | None = None
     label: str = ""
     error: str
 
@@ -60,6 +61,7 @@ class JobResponse(BaseModel):
     errorLog: str
     errors: list[JobItemErrorResponse] = Field(default_factory=list)
     failedAssetIds: list[str] = Field(default_factory=list)
+    failedDocumentIds: list[str] = Field(default_factory=list)
     createdAt: str
     updatedAt: str
 

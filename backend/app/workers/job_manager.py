@@ -8,6 +8,7 @@ import logging
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
@@ -34,7 +35,21 @@ from app.services.asset_vector_service import (
     load_asset_vector_inputs_sync,
     upsert_asset_vectors_sync,
 )
-from app.services.image_processing import prepare_image_for_vlm
+from app.services.chunking import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    ChunkDraft,
+    chunk_sections,
+)
+from app.services.document_parser import (
+    DocumentFormat,
+    DocumentParseError,
+    JsonFieldMapping,
+    ParsedDocument,
+    extracted_cache_filename,
+    parse_document_file,
+)
+from app.services.image_processing import prepare_image_for_vlm, write_bytes_atomic
 from app.services.model_client import ModelClientService, VlmEntityHint
 
 logger = logging.getLogger("gamelorehub.job_manager")
@@ -65,35 +80,54 @@ def _parse_json_str_list(raw: str | None) -> list[str]:
     return [str(item).strip() for item in parsed if isinstance(item, str) and item.strip()]
 
 
-def _parse_error_log(raw: str | None) -> tuple[list[JobItemErrorResponse], list[str]]:
+def _parse_error_log(
+    raw: str | None,
+) -> tuple[list[JobItemErrorResponse], list[str], list[str]]:
     """Parse structured JSON error_log entries (with plain-text fallback)."""
     if not raw or not raw.strip():
-        return [], []
+        return [], [], []
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        return [JobItemErrorResponse(assetId=None, label="", error=raw.strip())], []
+        return (
+            [JobItemErrorResponse(assetId=None, documentId=None, label="", error=raw.strip())],
+            [],
+            [],
+        )
 
     if not isinstance(parsed, list):
-        return [JobItemErrorResponse(assetId=None, label="", error=raw.strip())], []
+        return (
+            [JobItemErrorResponse(assetId=None, documentId=None, label="", error=raw.strip())],
+            [],
+            [],
+        )
 
     errors: list[JobItemErrorResponse] = []
     failed_asset_ids: list[str] = []
-    seen_ids: set[str] = set()
+    failed_document_ids: list[str] = []
+    seen_asset_ids: set[str] = set()
+    seen_doc_ids: set[str] = set()
     for entry in parsed:
         if not isinstance(entry, dict):
             continue
         raw_aid = entry.get("assetId")
         aid = str(raw_aid) if isinstance(raw_aid, str) and raw_aid.strip() else None
+        raw_did = entry.get("documentId")
+        did = str(raw_did) if isinstance(raw_did, str) and raw_did.strip() else None
         label = str(entry.get("label") or "")
         err_msg = str(entry.get("error") or "")
         if not err_msg:
             continue
-        errors.append(JobItemErrorResponse(assetId=aid, label=label, error=err_msg))
-        if aid and aid not in seen_ids:
-            seen_ids.add(aid)
+        errors.append(
+            JobItemErrorResponse(assetId=aid, documentId=did, label=label, error=err_msg)
+        )
+        if aid and aid not in seen_asset_ids:
+            seen_asset_ids.add(aid)
             failed_asset_ids.append(aid)
-    return errors, failed_asset_ids
+        if did and did not in seen_doc_ids:
+            seen_doc_ids.add(did)
+            failed_document_ids.append(did)
+    return errors, failed_asset_ids, failed_document_ids
 
 
 def _append_error_log(raw: str | None, entry: dict[str, Any]) -> str:
@@ -123,7 +157,7 @@ def _row_to_job_response(row: sqlite3.Row) -> JobResponse:
         progress = 0
 
     raw_error_log = str(row["error_log"] or "")
-    errors, failed_asset_ids = _parse_error_log(raw_error_log)
+    errors, failed_asset_ids, failed_document_ids = _parse_error_log(raw_error_log)
     return JobResponse(
         id=str(row["id"]),
         type=row["type"],
@@ -137,6 +171,7 @@ def _row_to_job_response(row: sqlite3.Row) -> JobResponse:
         errorLog=raw_error_log,
         errors=errors,
         failedAssetIds=failed_asset_ids,
+        failedDocumentIds=failed_document_ids,
         createdAt=str(row["created_at"]),
         updatedAt=str(row["updated_at"]),
     )
@@ -160,6 +195,20 @@ def _merge_vlm_tags(existing_tags: list[str], suggested_tags: list[str]) -> list
     return normalize_tags(merged)
 
 
+@dataclass(frozen=True, slots=True)
+class DocIngestTaskSpec:
+    """Single uploaded document queued for background parsing and chunking."""
+
+    document_id: str
+    title: str
+    source_filename: str
+    source_format: DocumentFormat
+    raw_filename: str
+    json_mapping: JsonFieldMapping | None = None
+    chunk_size: int = DEFAULT_CHUNK_SIZE
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
+
+
 @dataclass(slots=True)
 class _RunningJob:
     """In-memory handle tracking an active asyncio background job for a game."""
@@ -167,7 +216,8 @@ class _RunningJob:
     job_id: str
     game_id: str
     job_type: JobType
-    asset_ids: list[str]
+    asset_ids: list[str] = field(default_factory=list)
+    document_ids: list[str] = field(default_factory=list)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
 
@@ -232,7 +282,7 @@ class JobManager:
                 return
             now = utc_now_iso()
 
-            def _recover_sync(conn: sqlite3.Connection) -> tuple[int, int]:
+            def _recover_sync(conn: sqlite3.Connection) -> tuple[int, int, int]:
                 job_cur = conn.execute(
                     """
                     UPDATE jobs
@@ -256,16 +306,27 @@ class JobManager:
                     """,
                     (now,),
                 )
-                return job_cur.rowcount, asset_cur.rowcount
+                doc_cur = conn.execute(
+                    """
+                    UPDATE documents
+                    SET status = 'error',
+                        error_message = '服务重启导致文档解析中断，请重新导入',
+                        updated_at = ?
+                    WHERE status IN ('pending', 'indexing')
+                    """,
+                    (now,),
+                )
+                return job_cur.rowcount, asset_cur.rowcount, doc_cur.rowcount
 
-            recovered_jobs, recovered_assets = await ctx.run_write(_recover_sync)
+            recovered_jobs, recovered_assets, recovered_docs = await ctx.run_write(_recover_sync)
             self._recovered_games.add(ctx.game_id)
-            if recovered_jobs or recovered_assets:
+            if recovered_jobs or recovered_assets or recovered_docs:
                 logger.info(
-                    "Recovered stale background state for game %s (jobs=%d, assets=%d)",
+                    "Recovered stale background state for game %s (jobs=%d, assets=%d, docs=%d)",
                     ctx.game_id,
                     recovered_jobs,
                     recovered_assets,
+                    recovered_docs,
                 )
 
     async def list_jobs(
@@ -1517,6 +1578,521 @@ class JobManager:
             WHERE id = ?
             """,
             (message[:1000], err_log, now, job_id),
+        )
+
+    async def enqueue_doc_ingest(
+        self,
+        game_id: str,
+        *,
+        specs: list[DocIngestTaskSpec],
+    ) -> JobResponse:
+        """Create a doc_ingest job and launch background parsing/chunking for accepted documents."""
+        if not specs:
+            raise BadRequestError("没有需要解析入库的文档", code="EMPTY_DOC_INGEST")
+        safe_game_id, _game_record, ctx = await self._resolve_game_context(game_id)
+
+        def _create_job(conn: sqlite3.Connection) -> JobResponse:
+            now = utc_now_iso()
+            job_id = str(uuid.uuid4())
+            init_msg = f"已加入文档解析切片队列，共 {len(specs)} 篇文档"
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    id, type, status, total, done, failed,
+                    message, error_log, created_at, updated_at
+                ) VALUES (?, 'doc_ingest', 'queued', ?, 0, 0, ?, '', ?, ?)
+                """,
+                (job_id, len(specs), init_msg, now, now),
+            )
+            row = conn.execute(
+                """
+                SELECT
+                    id, type, status, total, done, failed,
+                    message, error_log, created_at, updated_at
+                FROM jobs
+                WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_job_response(row)
+
+        job = await ctx.run_write(_create_job)
+        running = _RunningJob(
+            job_id=job.id,
+            game_id=safe_game_id,
+            job_type="doc_ingest",
+            document_ids=[spec.document_id for spec in specs],
+        )
+        await self._register_running_job(running)
+        running.task = asyncio.create_task(
+            self._run_doc_ingest_job(
+                running=running,
+                ctx=ctx,
+                specs=list(specs),
+            ),
+            name=f"doc-ingest-{safe_game_id[:8]}-{job.id[:8]}",
+        )
+        return job
+
+    async def _run_doc_ingest_job(
+        self,
+        *,
+        running: _RunningJob,
+        ctx: GameContext,
+        specs: list[DocIngestTaskSpec],
+    ) -> None:
+        job_id = running.job_id
+        doc_ids = [spec.document_id for spec in specs]
+        total = len(specs)
+        total_chunks_created = 0
+
+        try:
+            if running.cancel_event.is_set() or ctx.is_closed:
+                await self._finalize_cancelled_doc_ingest_job(
+                    ctx,
+                    job_id=job_id,
+                    doc_ids=doc_ids,
+                )
+                return
+
+            await self._safe_run_write(
+                ctx,
+                lambda conn: conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'running',
+                        message = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (f"正在解析文档并切片（0/{total}）", utc_now_iso(), job_id),
+                ),
+            )
+
+            for spec in specs:
+                if running.cancel_event.is_set() or ctx.is_closed:
+                    await self._finalize_cancelled_doc_ingest_job(
+                        ctx,
+                        job_id=job_id,
+                        doc_ids=doc_ids,
+                    )
+                    return
+
+                # 1. Verify the document still exists and mark it indexing.
+                def _mark_indexing(
+                    conn: sqlite3.Connection,
+                    *,
+                    target_doc_id: str = spec.document_id,
+                ) -> bool:
+                    exists = conn.execute(
+                        "SELECT 1 FROM documents WHERE id = ?",
+                        (target_doc_id,),
+                    ).fetchone()
+                    if exists is None:
+                        return False
+                    conn.execute(
+                        """
+                        UPDATE documents
+                        SET status = 'indexing', error_message = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (utc_now_iso(), target_doc_id),
+                    )
+                    return True
+
+                still_exists = await self._safe_run_write(ctx, _mark_indexing)
+                if not still_exists:
+                    # Document was deleted while queued; skip gracefully and count as done.
+                    await self._safe_run_write(
+                        ctx,
+                        lambda conn, _id=spec.document_id: self._record_doc_ingest_success_sync(
+                            conn,
+                            job_id=job_id,
+                            document_id=_id,
+                            chunks=None,
+                            skip_doc_write=True,
+                        ),
+                    )
+                    continue
+
+                # 2. Parse & chunk off the event loop (CPU-bound PDF/DOCX/JSON work).
+                try:
+                    raw_file_path = ctx.resolve_subpath("rawDocs", spec.raw_filename)
+                    parsed, chunks = await asyncio.to_thread(
+                        self._parse_and_chunk_sync,
+                        raw_file_path,
+                        spec,
+                    )
+                    # Cache normalized extracted Markdown for PDF/DOCX/JSON for instant preview.
+                    if spec.source_format in ("pdf", "docx", "json"):
+                        cache_path = ctx.resolve_subpath(
+                            "rawDocs",
+                            extracted_cache_filename(spec.document_id),
+                        )
+                        await asyncio.to_thread(
+                            write_bytes_atomic,
+                            cache_path,
+                            parsed.normalized_text.encode("utf-8"),
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except DocumentParseError as exc:
+                    err_msg = exc.message
+                    logger.warning(
+                        "Document ingest failed for %s (%s) in game %s: %s",
+                        spec.document_id,
+                        spec.source_filename,
+                        running.game_id,
+                        err_msg,
+                    )
+                    await self._safe_run_write(
+                        ctx,
+                        lambda conn, _spec=spec, _err=err_msg: self._record_doc_ingest_failure_sync(
+                            conn,
+                            job_id=job_id,
+                            document_id=_spec.document_id,
+                            label=_spec.source_filename,
+                            error_message=_err,
+                        ),
+                    )
+                    continue
+                except Exception as exc:
+                    err_msg = f"文档解析失败：{exc}"
+                    logger.exception(
+                        "Unexpected error parsing document %s (%s) in game %s",
+                        spec.document_id,
+                        spec.source_filename,
+                        running.game_id,
+                    )
+                    await self._safe_run_write(
+                        ctx,
+                        lambda conn, _spec=spec, _err=err_msg: self._record_doc_ingest_failure_sync(
+                            conn,
+                            job_id=job_id,
+                            document_id=_spec.document_id,
+                            label=_spec.source_filename,
+                            error_message=_err,
+                        ),
+                    )
+                    continue
+
+                if running.cancel_event.is_set() or ctx.is_closed:
+                    await self._finalize_cancelled_doc_ingest_job(
+                        ctx,
+                        job_id=job_id,
+                        doc_ids=doc_ids,
+                    )
+                    return
+
+                # 3. Persist chunks and mark document ready.
+                total_chunks_created += len(chunks)
+                await self._safe_run_write(
+                    ctx,
+                    lambda conn, _id=spec.document_id, _chunks=chunks: (
+                        self._record_doc_ingest_success_sync(
+                            conn,
+                            job_id=job_id,
+                            document_id=_id,
+                            chunks=_chunks,
+                            skip_doc_write=False,
+                        )
+                    ),
+                )
+
+            if running.cancel_event.is_set() or ctx.is_closed:
+                await self._finalize_cancelled_doc_ingest_job(
+                    ctx,
+                    job_id=job_id,
+                    doc_ids=doc_ids,
+                )
+                return
+
+            await self._finalize_doc_ingest_job(
+                ctx,
+                job_id=job_id,
+                total_chunks_created=total_chunks_created,
+            )
+        except asyncio.CancelledError:
+            running.cancel_event.set()
+            await self._finalize_cancelled_doc_ingest_job(
+                ctx,
+                job_id=job_id,
+                doc_ids=doc_ids,
+            )
+            return
+        except Exception as exc:
+            err_msg = f"文档解析任务异常中止：{exc}"
+            logger.exception("Unexpected crash in doc_ingest job %s: %s", job_id, exc)
+            await self._safe_run_write(
+                ctx,
+                lambda conn: self._mark_doc_ingest_unexpected_error_sync(
+                    conn,
+                    job_id=job_id,
+                    doc_ids=doc_ids,
+                    error_text=err_msg,
+                ),
+            )
+        finally:
+            await self._unregister_running_job(running)
+
+    @staticmethod
+    def _parse_and_chunk_sync(
+        raw_file_path: Path,
+        spec: DocIngestTaskSpec,
+    ) -> tuple[ParsedDocument, list[ChunkDraft]]:
+        parsed = parse_document_file(
+            raw_file_path,
+            source_format=spec.source_format,
+            json_mapping=spec.json_mapping,
+        )
+        chunks = chunk_sections(
+            parsed.sections,
+            chunk_size=spec.chunk_size,
+            chunk_overlap=spec.chunk_overlap,
+        )
+        if not chunks:
+            raise DocumentParseError(
+                "文档切片结果为空，未提取到有效文本内容",
+                code="EMPTY_DOCUMENT",
+            )
+        return parsed, chunks
+
+    @staticmethod
+    def _record_doc_ingest_success_sync(
+        conn: sqlite3.Connection,
+        *,
+        job_id: str,
+        document_id: str,
+        chunks: list[ChunkDraft] | None,
+        skip_doc_write: bool,
+    ) -> None:
+        now = utc_now_iso()
+        if not skip_doc_write and chunks is not None:
+            doc_exists = conn.execute(
+                "SELECT 1 FROM documents WHERE id = ?",
+                (document_id,),
+            ).fetchone()
+            if doc_exists is not None:
+                conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+                conn.executemany(
+                    """
+                    INSERT INTO chunks (
+                        id, document_id, seq_index, heading_path, content,
+                        token_estimate, linked_entity_ids_json, is_manual_edited,
+                        embedding_status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '[]', 0, 'pending', ?)
+                    """,
+                    [
+                        (
+                            str(uuid.uuid4()),
+                            document_id,
+                            draft.seq_index,
+                            draft.heading_path,
+                            draft.content,
+                            draft.token_estimate,
+                            now,
+                        )
+                        for draft in chunks
+                    ],
+                )
+                conn.execute(
+                    """
+                    UPDATE documents
+                    SET status = 'ready',
+                        chunk_count = ?,
+                        error_message = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (len(chunks), now, document_id),
+                )
+
+        row = conn.execute(
+            "SELECT total, done, failed FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return
+        total = int(row["total"])
+        new_done = int(row["done"]) + 1
+        failed = int(row["failed"])
+        processed = new_done + failed
+        msg = (
+            f"正在解析文档并切片（{processed}/{total}，失败 {failed}）"
+            if failed > 0
+            else f"正在解析文档并切片（{processed}/{total}）"
+        )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET done = ?, message = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_done, msg, now, job_id),
+        )
+
+    @staticmethod
+    def _record_doc_ingest_failure_sync(
+        conn: sqlite3.Connection,
+        *,
+        job_id: str,
+        document_id: str,
+        label: str,
+        error_message: str,
+    ) -> None:
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = 'error',
+                chunk_count = 0,
+                error_message = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (error_message[:1000], now, document_id),
+        )
+        row = conn.execute(
+            "SELECT total, done, failed, error_log FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return
+        total = int(row["total"])
+        done = int(row["done"])
+        new_failed = int(row["failed"]) + 1
+        processed = done + new_failed
+        next_log = _append_error_log(
+            row["error_log"],
+            {
+                "documentId": document_id,
+                "label": label,
+                "error": error_message[:1000],
+            },
+        )
+        msg = f"正在解析文档并切片（{processed}/{total}，失败 {new_failed}）"
+        conn.execute(
+            """
+            UPDATE jobs
+            SET failed = ?, message = ?, error_log = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_failed, msg, next_log, now, job_id),
+        )
+
+    async def _finalize_doc_ingest_job(
+        self,
+        ctx: GameContext,
+        *,
+        job_id: str,
+        total_chunks_created: int,
+    ) -> None:
+        def _finish(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT total, done, failed FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            total = int(row["total"])
+            done = int(row["done"])
+            failed = int(row["failed"])
+            now = utc_now_iso()
+            if done == 0 and failed > 0:
+                status: JobStatus = "error"
+                msg = f"文档解析全部失败（0/{total} 成功，{failed} 篇失败，请展开查看错误原因）"
+            elif failed > 0:
+                status = "done"
+                msg = (
+                    f"文档解析完成：{done}/{total} 篇成功（共生成 {total_chunks_created} 条切片），"
+                    f"{failed} 篇失败"
+                )
+            else:
+                status = "done"
+                msg = (
+                    f"文档解析全部完成：{done}/{total} 篇就绪，共生成 {total_chunks_created} 条切片"
+                )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, msg, now, job_id),
+            )
+
+        await self._safe_run_write(ctx, _finish)
+
+    async def _finalize_cancelled_doc_ingest_job(
+        self,
+        ctx: GameContext,
+        *,
+        job_id: str,
+        doc_ids: list[str],
+    ) -> None:
+        def _cleanup(conn: sqlite3.Connection) -> None:
+            now = utc_now_iso()
+            if doc_ids:
+                placeholders = ", ".join("?" for _ in doc_ids)
+                conn.execute(
+                    f"""
+                    UPDATE documents
+                    SET status = 'error',
+                        error_message = '导入任务已手动取消',
+                        updated_at = ?
+                    WHERE id IN ({placeholders})
+                      AND status IN ('pending', 'indexing')
+                    """,
+                    [now, *doc_ids],
+                )
+            row = conn.execute(
+                "SELECT total, done, failed FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            total = int(row["total"])
+            done = int(row["done"])
+            failed = int(row["failed"])
+            msg = f"文档解析任务已取消（已完成 {done}/{total}，失败 {failed}）"
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled', message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (msg, now, job_id),
+            )
+
+        await self._safe_run_write(ctx, _cleanup)
+
+    @staticmethod
+    def _mark_doc_ingest_unexpected_error_sync(
+        conn: sqlite3.Connection,
+        *,
+        job_id: str,
+        doc_ids: list[str],
+        error_text: str,
+    ) -> None:
+        now = utc_now_iso()
+        if doc_ids:
+            placeholders = ", ".join("?" for _ in doc_ids)
+            conn.execute(
+                f"""
+                UPDATE documents
+                SET status = 'error', error_message = ?, updated_at = ?
+                WHERE id IN ({placeholders}) AND status IN ('pending', 'indexing')
+                """,
+                [error_text[:1000], now, *doc_ids],
+            )
+        conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'error', message = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (error_text[:1000], now, job_id),
         )
 
     async def _finalize_cancelled_reindex_job(

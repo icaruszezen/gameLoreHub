@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     data_dir: Path = PROJECT_ROOT / "data"
     frontend_dist_dir: Path = PROJECT_ROOT / "frontend" / "dist"
     max_asset_size_mb: int = 50
+    max_document_size_mb: int = 50
     asset_thumb_max_edge: int = 400
     cors_origins: list[str] = [
         "http://127.0.0.1:5173",
@@ -40,11 +41,22 @@ class Settings(BaseSettings):
     def max_asset_size_bytes(self) -> int:
         return self.max_asset_size_mb * 1024 * 1024
 
+    @property
+    def max_document_size_bytes(self) -> int:
+        return self.max_document_size_mb * 1024 * 1024
+
     @field_validator("max_asset_size_mb")
     @classmethod
     def _validate_max_asset_size_mb(cls, value: int) -> int:
         if value < 1 or value > 500:
             raise ValueError("max_asset_size_mb 必须在 1 到 500 之间")
+        return value
+
+    @field_validator("max_document_size_mb")
+    @classmethod
+    def _validate_max_document_size_mb(cls, value: int) -> int:
+        if value < 1 or value > 500:
+            raise ValueError("max_document_size_mb 必须在 1 到 500 之间")
         return value
 
     @field_validator("asset_thumb_max_edge")

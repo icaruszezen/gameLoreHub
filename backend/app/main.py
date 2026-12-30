@@ -17,10 +17,11 @@ from app.db.global_db import GlobalDatabase
 from app.errors import register_exception_handlers
 from app.logging import configure_logging
 from app.middleware import RequestContextMiddleware
-from app.routers import assets, entities, games, health, jobs, search
+from app.routers import assets, documents, entities, games, health, jobs, search
 from app.routers import settings as settings_router
 from app.services.asset_service import AssetService
 from app.services.asset_vector_service import AssetVectorService
+from app.services.document_service import DocumentService
 from app.services.entity_service import EntityService
 from app.services.game_service import GameService
 from app.services.model_client import ModelClientService
@@ -84,6 +85,12 @@ def create_app(
         max_asset_size_bytes=active_settings.max_asset_size_bytes,
         thumb_max_edge=active_settings.asset_thumb_max_edge,
     )
+    document_service = DocumentService(
+        global_db=global_db,
+        context_manager=context_manager,
+        job_manager=job_manager,
+        max_document_size_bytes=active_settings.max_document_size_bytes,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -122,6 +129,7 @@ def create_app(
     application.state.game_service = game_service
     application.state.entity_service = entity_service
     application.state.asset_service = asset_service
+    application.state.document_service = document_service
 
     if active_settings.cors_origins:
         application.add_middleware(
@@ -140,6 +148,7 @@ def create_app(
     application.include_router(settings_router.router)
     application.include_router(games.router)
     application.include_router(entities.router)
+    application.include_router(documents.router)
     application.include_router(assets.router)
     application.include_router(jobs.router)
     application.include_router(search.router)

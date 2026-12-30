@@ -5,6 +5,7 @@ export type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled'
 
 export interface JobItemError {
   assetId: string | null
+  documentId: string | null
   label: string
   error: string
 }
@@ -22,6 +23,7 @@ export interface JobItem {
   errorLog: string
   errors: JobItemError[]
   failedAssetIds: string[]
+  failedDocumentIds: string[]
   createdAt: string
   updatedAt: string
 }
@@ -61,7 +63,7 @@ export interface ListJobsQuery {
 }
 
 export const JOB_TYPE_LABELS: Record<JobType, string> = {
-  doc_ingest: '文档解析与向量化',
+  doc_ingest: '文档解析与切片',
   vlm_batch: '批量语义打标（VLM）',
   rebuild_vectors: '重建视觉向量索引',
 }
