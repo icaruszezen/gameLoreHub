@@ -17,6 +17,8 @@
   --glh-cover-monogram: rgba(38, 50, 56, 0.72);
   --glh-tag-bg: #f3f3ef;
   --glh-tag-border: #e2e2dc;
+  --glh-mark-bg: #f3e4b8;
+  --glh-mark-text: #1f2428;
 }
 
 [data-theme='dark'] {
@@ -37,6 +39,8 @@
   --glh-cover-monogram: rgba(230, 232, 235, 0.78);
   --glh-tag-bg: #25282d;
   --glh-tag-border: #343840;
+  --glh-mark-bg: #514424;
+  --glh-mark-text: #f3e8c8;
 }
 
 *,
@@ -1802,4 +1806,157 @@ body,
   .glh-doc-chunk-params-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Global Embedding Dimension Mismatch & Reindex Banner */
+.glh-global-reindex-wrap {
+  padding: 14px 24px 0;
+}
+
+/* Knowledge Index Strip, Chunk Editing & Highlighting */
+.glh-knowledge-index-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+.glh-chunk-card {
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+
+.glh-chunk-card--highlighted {
+  border-color: var(--glh-accent);
+  background: var(--glh-surface-selected);
+}
+
+.glh-chunk-card-actions {
+  margin-left: 2px;
+  padding-left: 6px;
+  border-left: 1px solid var(--glh-border);
+}
+
+.glh-chunk-card-entities {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px 11px;
+  border-top: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+/* Lore Hybrid Search Drawer */
+.glh-lore-search-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.glh-lore-search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.glh-lore-search-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+.glh-lore-hit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.glh-lore-hit-card {
+  border-radius: 8px;
+  border: 1px solid var(--glh-border);
+  background: var(--glh-surface);
+  overflow: hidden;
+}
+
+.glh-lore-hit-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+.glh-lore-hit-source {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.glh-lore-hit-path {
+  padding: 7px 14px 0;
+}
+
+.glh-lore-hit-body {
+  padding: 10px 14px 12px;
+  color: var(--glh-text);
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.glh-lore-hit-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--glh-border);
+  background: var(--glh-surface-subtle);
+}
+
+.glh-search-highlight {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--glh-mark-bg);
+  color: var(--glh-mark-text);
+}
+
+/* Settings Dimension Mismatch Affected Games Panel */
+.glh-settings-mismatch-box {
+  margin-top: 4px;
+}
+
+.glh-settings-mismatch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.glh-settings-mismatch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--glh-border);
+  background: var(--glh-surface);
 }

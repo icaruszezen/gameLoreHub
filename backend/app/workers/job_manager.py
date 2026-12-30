@@ -50,6 +50,17 @@ from app.services.document_parser import (
     parse_document_file,
 )
 from app.services.image_processing import prepare_image_for_vlm, write_bytes_atomic
+from app.services.lore_vector_service import (
+    ChunkVectorInput,
+    LoreVectorService,
+    bulk_insert_chunks_fts_sync,
+    delete_chunk_fts_sync,
+    delete_chunk_vectors_sync,
+    load_chunk_vector_inputs_sync,
+    mark_chunks_embedding_status_sync,
+    rebuild_all_chunks_fts_sync,
+    upsert_chunk_vectors_sync,
+)
 from app.services.model_client import ModelClientService, VlmEntityHint
 
 logger = logging.getLogger("gamelorehub.job_manager")
@@ -197,7 +208,7 @@ def _merge_vlm_tags(existing_tags: list[str], suggested_tags: list[str]) -> list
 
 @dataclass(frozen=True, slots=True)
 class DocIngestTaskSpec:
-    """Single uploaded document queued for background parsing and chunking."""
+    """Single document queued for background parsing, chunking, and indexing."""
 
     document_id: str
     title: str
@@ -207,6 +218,7 @@ class DocIngestTaskSpec:
     json_mapping: JsonFieldMapping | None = None
     chunk_size: int = DEFAULT_CHUNK_SIZE
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
+    is_reparse: bool = False
 
 
 @dataclass(slots=True)
@@ -232,11 +244,13 @@ class JobManager:
         context_manager: GameContextManager,
         model_client: ModelClientService,
         vector_service: AssetVectorService,
+        lore_vector_service: LoreVectorService,
     ) -> None:
         self._global_db = global_db
         self._context_manager = context_manager
         self._model_client = model_client
         self._vector_service = vector_service
+        self._lore_vector_service = lore_vector_service
 
         self._lock = asyncio.Lock()
         self._active_jobs: dict[str, dict[str, _RunningJob]] = {}
@@ -571,8 +585,17 @@ class JobManager:
             message=msg,
         )
 
+    async def is_document_ingesting(self, game_id: str, document_id: str) -> bool:
+        """Return True if an active in-memory doc_ingest job currently targets document_id."""
+        async with self._lock:
+            game_jobs = self._active_jobs.get(game_id, {})
+            return any(
+                j.job_type == "doc_ingest" and document_id in j.document_ids
+                for j in game_jobs.values()
+            )
+
     async def enqueue_rebuild_vectors(self, game_id: str) -> ReindexResponse:
-        """Start a background rebuild_vectors job to recreate assets_vec (and chunks_vec)."""
+        """Start a background rebuild_vectors job to recreate BOTH chunks_vec and assets_vec."""
         safe_game_id, _game_record, ctx = await self._resolve_game_context(game_id)
         await self._model_client.get_embedding_config()
 
@@ -585,16 +608,25 @@ class JobManager:
                     details={"gameId": safe_game_id},
                 )
 
-        def _create_job(conn: sqlite3.Connection) -> tuple[JobResponse, list[AssetVectorInput]]:
-            all_inputs = load_asset_vector_inputs_sync(conn, asset_ids=None)
-            indexable = [item for item in all_inputs if item.text]
+        def _create_job(
+            conn: sqlite3.Connection,
+        ) -> tuple[JobResponse, list[ChunkVectorInput], list[AssetVectorInput]]:
+            all_chunk_inputs = load_chunk_vector_inputs_sync(conn)
+            indexable_chunks = [item for item in all_chunk_inputs if item.text]
+            all_asset_inputs = load_asset_vector_inputs_sync(conn, asset_ids=None)
+            indexable_assets = [item for item in all_asset_inputs if item.text]
+            total_items = len(indexable_chunks) + len(indexable_assets)
+
             now = utc_now_iso()
             job_id = str(uuid.uuid4())
-            init_msg = (
-                f"准备重建视觉素材向量索引，共 {len(indexable)} 张可索引素材"
-                if indexable
-                else "准备重新初始化向量索引表结构"
-            )
+            if total_items > 0:
+                init_msg = (
+                    f"准备重建全库向量索引（{len(indexable_chunks)} 条剧情切片 + "
+                    f"{len(indexable_assets)} 张视觉素材）"
+                )
+            else:
+                init_msg = "准备重新初始化全库向量索引表结构"
+
             conn.execute(
                 """
                 INSERT INTO jobs (
@@ -602,7 +634,7 @@ class JobManager:
                     message, error_log, created_at, updated_at
                 ) VALUES (?, 'rebuild_vectors', 'queued', ?, 0, 0, ?, '', ?, ?)
                 """,
-                (job_id, len(indexable), init_msg, now, now),
+                (job_id, total_items, init_msg, now, now),
             )
             row = conn.execute(
                 """
@@ -615,22 +647,24 @@ class JobManager:
                 (job_id,),
             ).fetchone()
             assert row is not None
-            return _row_to_job_response(row), indexable
+            return _row_to_job_response(row), indexable_chunks, indexable_assets
 
-        job, indexable_inputs = await ctx.run_write(_create_job)
+        job, chunk_inputs, asset_inputs = await ctx.run_write(_create_job)
 
         running = _RunningJob(
             job_id=job.id,
             game_id=safe_game_id,
             job_type="rebuild_vectors",
-            asset_ids=[item.asset_id for item in indexable_inputs],
+            asset_ids=[item.asset_id for item in asset_inputs],
+            document_ids=list(dict.fromkeys(item.document_id for item in chunk_inputs)),
         )
         await self._register_running_job(running)
         running.task = asyncio.create_task(
             self._run_rebuild_vectors_job(
                 running=running,
                 ctx=ctx,
-                indexable_inputs=indexable_inputs,
+                chunk_inputs=chunk_inputs,
+                asset_inputs=asset_inputs,
             ),
             name=f"reindex-{safe_game_id[:8]}-{job.id[:8]}",
         )
@@ -1273,10 +1307,13 @@ class JobManager:
         *,
         running: _RunningJob,
         ctx: GameContext,
-        indexable_inputs: list[AssetVectorInput],
+        chunk_inputs: list[ChunkVectorInput],
+        asset_inputs: list[AssetVectorInput],
     ) -> None:
         job_id = running.job_id
-        total = len(indexable_inputs)
+        total_chunks = len(chunk_inputs)
+        total_assets = len(asset_inputs)
+        total = total_chunks + total_assets
 
         try:
             if running.cancel_event.is_set():
@@ -1294,7 +1331,10 @@ class JobManager:
                     WHERE id = ?
                     """,
                     (
-                        f"正在重建视觉素材向量索引（0/{total}）"
+                        (
+                            f"正在重建全库向量索引（0/{total}："
+                            f"{total_chunks} 条切片 + {total_assets} 张素材）"
+                        )
                         if total > 0
                         else "正在校验维度并重新初始化向量表",
                         utc_now_iso(),
@@ -1330,41 +1370,71 @@ class JobManager:
             target_model = emb_cfg.model
             done_count = 0
             failed_count = 0
+            chunk_done_count = 0
+            asset_done_count = 0
 
-            for start in range(0, total, EMBEDDING_BATCH_SIZE):
+            def _ensure_recreated_sync(
+                conn: sqlite3.Connection,
+                *,
+                cur_dim: int,
+                cur_model: str,
+            ) -> None:
+                nonlocal recreated
+                if recreated:
+                    return
+                recreate_vector_tables_sync(
+                    conn,
+                    embedding_dim=cur_dim,
+                    embedding_model=cur_model,
+                )
+                # Also refresh chunks_fts cleanly so legacy pre-FTS chunks are fully indexed.
+                rebuild_all_chunks_fts_sync(conn)
+                if chunk_inputs:
+                    mark_chunks_embedding_status_sync(
+                        conn,
+                        [item.chunk_id for item in chunk_inputs],
+                        "pending",
+                    )
+                recreated = True
+
+            def _validate_emb_dim(actual_dim: int, model_name: str) -> None:
+                nonlocal target_dim, target_model
+                target_model = model_name
+                if emb_cfg.dimensions is not None and actual_dim != emb_cfg.dimensions:
+                    raise ConflictError(
+                        f"全局 Embedding 配置维度为 {emb_cfg.dimensions}，但模型实测输出为 "
+                        f"{actual_dim} 维，请先在「模型与系统设置」重新探测并保存维度",
+                        code="EMBEDDING_DIM_MISMATCH",
+                    )
+                if target_dim is None:
+                    target_dim = actual_dim
+                elif actual_dim != target_dim:
+                    raise ConflictError(
+                        f"重建过程中 Embedding 返回维度不一致（{target_dim} vs {actual_dim}）",
+                        code="EMBEDDING_DIM_MISMATCH",
+                    )
+
+            # Phase 1: Rebuild chunks_vec (and chunks_fts).
+            for start in range(0, total_chunks, EMBEDDING_BATCH_SIZE):
                 if running.cancel_event.is_set() or ctx.is_closed:
                     await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
                     return
 
-                batch = indexable_inputs[start : start + EMBEDDING_BATCH_SIZE]
+                batch = chunk_inputs[start : start + EMBEDDING_BATCH_SIZE]
                 batch_vectors: dict[str, list[float]] = {}
+                batch_failed_ids: list[str] = []
                 batch_errors: list[dict[str, Any]] = []
 
                 try:
                     batch_res = await self._model_client.embed_texts([item.text for item in batch])
-                    actual_dim = batch_res.dimension
-                    target_model = batch_res.model
-                    if emb_cfg.dimensions is not None and actual_dim != emb_cfg.dimensions:
-                        raise ConflictError(
-                            f"全局 Embedding 配置维度为 {emb_cfg.dimensions}，但模型实测输出为 "
-                            f"{actual_dim} 维，请先在「模型与系统设置」重新探测并保存维度",
-                            code="EMBEDDING_DIM_MISMATCH",
-                        )
-                    if target_dim is None:
-                        target_dim = actual_dim
-                    elif actual_dim != target_dim:
-                        raise ConflictError(
-                            f"重建过程中 Embedding 返回维度不一致（{target_dim} vs {actual_dim}）",
-                            code="EMBEDDING_DIM_MISMATCH",
-                        )
+                    _validate_emb_dim(batch_res.dimension, batch_res.model)
                     for item, vec in zip(batch, batch_res.vectors, strict=True):
-                        batch_vectors[item.asset_id] = vec
+                        batch_vectors[item.chunk_id] = vec
                 except ConflictError:
                     raise
                 except AppError as batch_err:
-                    # Fall back per item so one bad asset does not abort the whole rebuild.
                     logger.warning(
-                        "Batch embedding failed during reindex %s, falling back per item: %s",
+                        "Chunk batch embedding failed during reindex %s, falling back per item: %s",
                         job_id,
                         batch_err.message,
                     )
@@ -1374,24 +1444,112 @@ class JobManager:
                             return
                         try:
                             vec, meta = await self._model_client.embed_text(item.text)
-                            if (
-                                emb_cfg.dimensions is not None
-                                and meta.dimension != emb_cfg.dimensions
-                            ):
-                                raise ConflictError(
-                                    f"全局 Embedding 配置维度为 {emb_cfg.dimensions}，"
-                                    f"但模型实测输出为 {meta.dimension} 维",
-                                    code="EMBEDDING_DIM_MISMATCH",
-                                )
-                            if target_dim is None:
-                                target_dim = meta.dimension
-                                target_model = meta.model
-                            elif meta.dimension != target_dim:
-                                raise ConflictError(
-                                    f"重建过程中 Embedding 返回维度不一致"
-                                    f"（{target_dim} vs {meta.dimension}）",
-                                    code="EMBEDDING_DIM_MISMATCH",
-                                )
+                            _validate_emb_dim(meta.dimension, meta.model)
+                            batch_vectors[item.chunk_id] = vec
+                        except ConflictError:
+                            raise
+                        except AppError as item_err:
+                            batch_failed_ids.append(item.chunk_id)
+                            label = (
+                                f"{item.document_title} #{item.seq_index + 1}"
+                                if item.document_title
+                                else f"切片 #{item.seq_index + 1}"
+                            )
+                            batch_errors.append(
+                                {
+                                    "documentId": item.document_id,
+                                    "label": label,
+                                    "error": item_err.message[:1000],
+                                }
+                            )
+
+                def _apply_chunk_batch(
+                    conn: sqlite3.Connection,
+                    *,
+                    cur_vectors: dict[str, list[float]] = batch_vectors,
+                    cur_failed_ids: list[str] = batch_failed_ids,
+                    cur_errors: list[dict[str, Any]] = batch_errors,
+                    cur_dim: int | None = target_dim,
+                    cur_model: str = target_model,
+                    prev_done: int = done_count,
+                    prev_failed: int = failed_count,
+                    prev_chunk_done: int = chunk_done_count,
+                ) -> tuple[int, int, int]:
+                    now = utc_now_iso()
+                    written = 0
+                    if cur_vectors and cur_dim is not None:
+                        _ensure_recreated_sync(conn, cur_dim=cur_dim, cur_model=cur_model)
+                        written = upsert_chunk_vectors_sync(
+                            conn,
+                            vectors_by_chunk_id=cur_vectors,
+                            delete_ids=[],
+                            embedding_dim=cur_dim,
+                            embedding_model=cur_model,
+                        )
+                    if cur_failed_ids:
+                        mark_chunks_embedding_status_sync(conn, cur_failed_ids, "error")
+
+                    cur_done = prev_done + written
+                    cur_failed = prev_failed + len(cur_errors)
+                    cur_chunk_done = prev_chunk_done + written
+                    row = conn.execute(
+                        "SELECT error_log FROM jobs WHERE id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    err_log = row["error_log"] if row is not None else ""
+                    for err_entry in cur_errors:
+                        err_log = _append_error_log(err_log, err_entry)
+                    processed = cur_done + cur_failed
+                    msg = (
+                        f"正在重建剧情切片向量（{processed}/{total}，失败 {cur_failed}）"
+                        if cur_failed > 0
+                        else f"正在重建剧情切片向量（{processed}/{total}）"
+                    )
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET done = ?, failed = ?, message = ?, error_log = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (cur_done, cur_failed, msg, err_log, now, job_id),
+                    )
+                    return cur_done, cur_failed, cur_chunk_done
+
+                updated_chunk = await self._safe_run_write(ctx, _apply_chunk_batch)
+                if updated_chunk is None:
+                    return
+                done_count, failed_count, chunk_done_count = updated_chunk
+
+            # Phase 2: Rebuild assets_vec.
+            for start in range(0, total_assets, EMBEDDING_BATCH_SIZE):
+                if running.cancel_event.is_set() or ctx.is_closed:
+                    await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
+                    return
+
+                batch = asset_inputs[start : start + EMBEDDING_BATCH_SIZE]
+                batch_vectors = {}
+                batch_errors = []
+
+                try:
+                    batch_res = await self._model_client.embed_texts([item.text for item in batch])
+                    _validate_emb_dim(batch_res.dimension, batch_res.model)
+                    for item, vec in zip(batch, batch_res.vectors, strict=True):
+                        batch_vectors[item.asset_id] = vec
+                except ConflictError:
+                    raise
+                except AppError as batch_err:
+                    logger.warning(
+                        "Asset batch embedding failed during reindex %s, falling back per item: %s",
+                        job_id,
+                        batch_err.message,
+                    )
+                    for item in batch:
+                        if running.cancel_event.is_set() or ctx.is_closed:
+                            await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
+                            return
+                        try:
+                            vec, meta = await self._model_client.embed_text(item.text)
+                            _validate_emb_dim(meta.dimension, meta.model)
                             batch_vectors[item.asset_id] = vec
                         except ConflictError:
                             raise
@@ -1404,7 +1562,7 @@ class JobManager:
                                 }
                             )
 
-                def _apply_batch(
+                def _apply_asset_batch(
                     conn: sqlite3.Connection,
                     *,
                     cur_vectors: dict[str, list[float]] = batch_vectors,
@@ -1413,18 +1571,12 @@ class JobManager:
                     cur_model: str = target_model,
                     prev_done: int = done_count,
                     prev_failed: int = failed_count,
-                ) -> tuple[int, int]:
-                    nonlocal recreated
+                    prev_asset_done: int = asset_done_count,
+                ) -> tuple[int, int, int]:
                     now = utc_now_iso()
                     written = 0
                     if cur_vectors and cur_dim is not None:
-                        if not recreated:
-                            recreate_vector_tables_sync(
-                                conn,
-                                embedding_dim=cur_dim,
-                                embedding_model=cur_model,
-                            )
-                            recreated = True
+                        _ensure_recreated_sync(conn, cur_dim=cur_dim, cur_model=cur_model)
                         written = upsert_asset_vectors_sync(
                             conn,
                             vectors_by_asset_id=cur_vectors,
@@ -1432,7 +1584,6 @@ class JobManager:
                             embedding_dim=cur_dim,
                             embedding_model=cur_model,
                         )
-                        # Heal assets whose VLM caption succeeded and only vectorization failed.
                         vec_ids = list(cur_vectors.keys())
                         placeholders = ", ".join("?" for _ in vec_ids)
                         conn.execute(
@@ -1448,6 +1599,7 @@ class JobManager:
 
                     cur_done = prev_done + written
                     cur_failed = prev_failed + len(cur_errors)
+                    cur_asset_done = prev_asset_done + written
                     row = conn.execute(
                         "SELECT error_log FROM jobs WHERE id = ?",
                         (job_id,),
@@ -1457,9 +1609,9 @@ class JobManager:
                         err_log = _append_error_log(err_log, err_entry)
                     processed = cur_done + cur_failed
                     msg = (
-                        f"正在重建视觉素材向量索引（{processed}/{total}，失败 {cur_failed}）"
+                        f"正在重建视觉素材向量（{processed}/{total}，失败 {cur_failed}）"
                         if cur_failed > 0
-                        else f"正在重建视觉素材向量索引（{processed}/{total}）"
+                        else f"正在重建视觉素材向量（{processed}/{total}）"
                     )
                     conn.execute(
                         """
@@ -1469,28 +1621,37 @@ class JobManager:
                         """,
                         (cur_done, cur_failed, msg, err_log, now, job_id),
                     )
-                    return cur_done, cur_failed
+                    return cur_done, cur_failed, cur_asset_done
 
-                updated = await self._safe_run_write(ctx, _apply_batch)
-                if updated is None:
+                updated_asset = await self._safe_run_write(ctx, _apply_asset_batch)
+                if updated_asset is None:
                     return
-                done_count, failed_count = updated
+                done_count, failed_count, asset_done_count = updated_asset
 
             # Finalize rebuild job status.
             def _finish_reindex(conn: sqlite3.Connection) -> None:
                 now = utc_now_iso()
+                detail_parts: list[str] = []
+                if total_chunks > 0:
+                    detail_parts.append(f"{chunk_done_count} 条剧情切片")
+                if total_assets > 0:
+                    detail_parts.append(f"{asset_done_count} 张视觉素材")
+                detail_summary = (
+                    " + ".join(detail_parts) if detail_parts else f"{done_count} 条记录"
+                )
+
                 if done_count == 0 and failed_count > 0:
                     status: JobStatus = "error"
-                    msg = f"向量索引重建失败（0/{total} 成功，{failed_count} 张失败）"
+                    msg = f"全库向量索引重建失败（0/{total} 成功，{failed_count} 项失败）"
                 elif failed_count > 0:
                     status = "done"
                     msg = (
-                        f"向量索引重建完成（{target_dim} 维）："
-                        f"{done_count}/{total} 张成功，{failed_count} 张失败"
+                        f"全库向量索引重建完成（{target_dim} 维）：已写入 {detail_summary}，"
+                        f"{failed_count} 项失败"
                     )
                 else:
                     status = "done"
-                    msg = f"向量索引重建完成，已写入 {done_count} 张素材向量（{target_dim} 维）"
+                    msg = f"全库向量索引重建完成（{target_dim} 维）：已写入 {detail_summary}"
                 conn.execute(
                     """
                     UPDATE jobs
@@ -1646,6 +1807,8 @@ class JobManager:
         doc_ids = [spec.document_id for spec in specs]
         total = len(specs)
         total_chunks_created = 0
+        total_chunks_indexed = 0
+        vector_warnings: list[str] = []
 
         try:
             if running.cancel_event.is_set() or ctx.is_closed:
@@ -1754,6 +1917,7 @@ class JobManager:
                             document_id=_spec.document_id,
                             label=_spec.source_filename,
                             error_message=_err,
+                            preserve_existing_chunks=_spec.is_reparse,
                         ),
                     )
                     continue
@@ -1773,6 +1937,7 @@ class JobManager:
                             document_id=_spec.document_id,
                             label=_spec.source_filename,
                             error_message=_err,
+                            preserve_existing_chunks=_spec.is_reparse,
                         ),
                     )
                     continue
@@ -1785,9 +1950,9 @@ class JobManager:
                     )
                     return
 
-                # 3. Persist chunks and mark document ready.
+                # 3. Persist chunks + jieba FTS5 rows atomically and mark document ready.
                 total_chunks_created += len(chunks)
-                await self._safe_run_write(
+                created_chunk_ids = await self._safe_run_write(
                     ctx,
                     lambda conn, _id=spec.document_id, _chunks=chunks: (
                         self._record_doc_ingest_success_sync(
@@ -1799,6 +1964,24 @@ class JobManager:
                         )
                     ),
                 )
+
+                # 4. Sync chunks_vec with graceful non-silent degradation (never holds DB lock).
+                if created_chunk_ids and not running.cancel_event.is_set() and not ctx.is_closed:
+                    vec_res = await self._lore_vector_service.sync_chunks(
+                        running.game_id,
+                        created_chunk_ids,
+                        strict=False,
+                    )
+                    total_chunks_indexed += vec_res.indexedCount
+                    if vec_res.status == "unconfigured":
+                        if "unconfigured" not in vector_warnings:
+                            vector_warnings.append("unconfigured")
+                    elif vec_res.status == "dim_mismatch":
+                        if "dim_mismatch" not in vector_warnings:
+                            vector_warnings.append("dim_mismatch")
+                    elif vec_res.status == "error":
+                        warn_text = vec_res.message or "部分切片语义向量写入失败"
+                        vector_warnings.append(warn_text)
 
             if running.cancel_event.is_set() or ctx.is_closed:
                 await self._finalize_cancelled_doc_ingest_job(
@@ -1812,6 +1995,8 @@ class JobManager:
                 ctx,
                 job_id=job_id,
                 total_chunks_created=total_chunks_created,
+                total_chunks_indexed=total_chunks_indexed,
+                vector_warnings=vector_warnings,
             )
         except asyncio.CancelledError:
             running.cancel_event.set()
@@ -1866,15 +2051,43 @@ class JobManager:
         document_id: str,
         chunks: list[ChunkDraft] | None,
         skip_doc_write: bool,
-    ) -> None:
+    ) -> list[str]:
         now = utc_now_iso()
+        created_chunk_ids: list[str] = []
         if not skip_doc_write and chunks is not None:
             doc_exists = conn.execute(
                 "SELECT 1 FROM documents WHERE id = ?",
                 (document_id,),
             ).fetchone()
             if doc_exists is not None:
+                old_rows = conn.execute(
+                    "SELECT id FROM chunks WHERE document_id = ?",
+                    (document_id,),
+                ).fetchall()
+                old_chunk_ids = [str(r["id"]) for r in old_rows]
+                if old_chunk_ids:
+                    delete_chunk_fts_sync(conn, old_chunk_ids)
+                    delete_chunk_vectors_sync(conn, old_chunk_ids)
                 conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+
+                chunk_rows: list[tuple[Any, ...]] = []
+                fts_entries: list[tuple[str, str, str]] = []
+                for draft in chunks:
+                    cid = str(uuid.uuid4())
+                    created_chunk_ids.append(cid)
+                    chunk_rows.append(
+                        (
+                            cid,
+                            document_id,
+                            draft.seq_index,
+                            draft.heading_path,
+                            draft.content,
+                            draft.token_estimate,
+                            now,
+                        )
+                    )
+                    fts_entries.append((cid, draft.heading_path, draft.content))
+
                 conn.executemany(
                     """
                     INSERT INTO chunks (
@@ -1883,19 +2096,9 @@ class JobManager:
                         embedding_status, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, '[]', 0, 'pending', ?)
                     """,
-                    [
-                        (
-                            str(uuid.uuid4()),
-                            document_id,
-                            draft.seq_index,
-                            draft.heading_path,
-                            draft.content,
-                            draft.token_estimate,
-                            now,
-                        )
-                        for draft in chunks
-                    ],
+                    chunk_rows,
                 )
+                bulk_insert_chunks_fts_sync(conn, fts_entries)
                 conn.execute(
                     """
                     UPDATE documents
@@ -1913,15 +2116,15 @@ class JobManager:
             (job_id,),
         ).fetchone()
         if row is None:
-            return
+            return created_chunk_ids
         total = int(row["total"])
         new_done = int(row["done"]) + 1
         failed = int(row["failed"])
         processed = new_done + failed
         msg = (
-            f"正在解析文档并切片（{processed}/{total}，失败 {failed}）"
+            f"正在解析文档并建立索引（{processed}/{total}，失败 {failed}）"
             if failed > 0
-            else f"正在解析文档并切片（{processed}/{total}）"
+            else f"正在解析文档并建立索引（{processed}/{total}）"
         )
         conn.execute(
             """
@@ -1931,6 +2134,7 @@ class JobManager:
             """,
             (new_done, msg, now, job_id),
         )
+        return created_chunk_ids
 
     @staticmethod
     def _record_doc_ingest_failure_sync(
@@ -1940,19 +2144,32 @@ class JobManager:
         document_id: str,
         label: str,
         error_message: str,
+        preserve_existing_chunks: bool = False,
     ) -> None:
         now = utc_now_iso()
-        conn.execute(
-            """
-            UPDATE documents
-            SET status = 'error',
-                chunk_count = 0,
-                error_message = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (error_message[:1000], now, document_id),
-        )
+        if preserve_existing_chunks:
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'error',
+                    error_message = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (error_message[:1000], now, document_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'error',
+                    chunk_count = 0,
+                    error_message = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (error_message[:1000], now, document_id),
+            )
         row = conn.execute(
             "SELECT total, done, failed, error_log FROM jobs WHERE id = ?",
             (job_id,),
@@ -1971,7 +2188,7 @@ class JobManager:
                 "error": error_message[:1000],
             },
         )
-        msg = f"正在解析文档并切片（{processed}/{total}，失败 {new_failed}）"
+        msg = f"正在解析文档并建立索引（{processed}/{total}，失败 {new_failed}）"
         conn.execute(
             """
             UPDATE jobs
@@ -1987,6 +2204,8 @@ class JobManager:
         *,
         job_id: str,
         total_chunks_created: int,
+        total_chunks_indexed: int,
+        vector_warnings: list[str],
     ) -> None:
         def _finish(conn: sqlite3.Connection) -> None:
             row = conn.execute(
@@ -1999,19 +2218,39 @@ class JobManager:
             done = int(row["done"])
             failed = int(row["failed"])
             now = utc_now_iso()
+
+            vec_suffix = ""
+            if total_chunks_created > 0:
+                if "dim_mismatch" in vector_warnings:
+                    vec_suffix = (
+                        "；已建立中文关键词索引，但向量维度与全局配置不一致，请点击「一键重建向量索引」"
+                    )
+                elif "unconfigured" in vector_warnings:
+                    vec_suffix = (
+                        "；已建立中文关键词索引（尚未配置 Embedding 模型，暂未生成语义向量）"
+                    )
+                elif vector_warnings:
+                    vec_suffix = (
+                        f"；已建立中文关键词索引，向量同步 {total_chunks_indexed}/"
+                        f"{total_chunks_created} 条（部分失败，可点击重建索引补齐）"
+                    )
+                elif total_chunks_indexed == total_chunks_created:
+                    vec_suffix = "，并完成中文分词与语义向量索引"
+
             if done == 0 and failed > 0:
                 status: JobStatus = "error"
                 msg = f"文档解析全部失败（0/{total} 成功，{failed} 篇失败，请展开查看错误原因）"
             elif failed > 0:
                 status = "done"
                 msg = (
-                    f"文档解析完成：{done}/{total} 篇成功（共生成 {total_chunks_created} 条切片），"
-                    f"{failed} 篇失败"
+                    f"文档解析完成：{done}/{total} 篇成功（共生成 {total_chunks_created} 条切片"
+                    f"{vec_suffix}），{failed} 篇失败"
                 )
             else:
                 status = "done"
                 msg = (
                     f"文档解析全部完成：{done}/{total} 篇就绪，共生成 {total_chunks_created} 条切片"
+                    f"{vec_suffix}"
                 )
             conn.execute(
                 """

@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
-import type { DeleteResultResponse } from './games'
+import type { VectorSyncResult } from './assets'
+import type { DeleteResultResponse, IndexStatus } from './games'
 import type { JobItem } from './jobs'
 
 export type DocumentCategory =
@@ -99,6 +100,51 @@ export interface DocumentListResponse {
   totalAll: number
   categoryCounts: Record<DocumentCategory, number>
   statusCounts: Record<DocumentStatus, number>
+  indexedChunkCount: number
+  totalChunkCount: number
+  pendingChunkCount: number
+  errorChunkCount: number
+  indexStatus: IndexStatus
+  embeddingModel: string | null
+  embeddingDim: number | null
+  globalEmbeddingDim: number | null
+}
+
+export interface DocumentReparsePayload {
+  overwriteManual?: boolean
+  chunkSize?: number
+  chunkOverlap?: number
+  jsonMapping?: JsonMappingPayload | null
+}
+
+export interface DocumentReparseResponse {
+  documentId: string
+  jobId: string
+  job: JobItem
+  overwroteManualCount: number
+}
+
+export interface ChunkCreatePayload {
+  headingPath?: string
+  content: string
+  linkedEntityIds?: string[]
+  afterChunkId?: string | null
+}
+
+export interface ChunkUpdatePayload {
+  headingPath?: string
+  content?: string
+  linkedEntityIds?: string[]
+}
+
+export interface ChunkMutationResponse extends ChunkItem {
+  vectorSync?: VectorSyncResult | null
+}
+
+export interface ChunkDeleteResponse extends DeleteResultResponse {
+  documentId: string
+  chunkCount: number
+  manualEditedCount: number
 }
 
 export interface DocumentUploadItemResult {
@@ -287,6 +333,61 @@ export function listDocumentChunks(
   return apiRequest<ChunkListResponse>(
     `/api/v1/games/${encodeURIComponent(gameId)}/documents/${encodeURIComponent(docId)}/chunks${suffix}`,
     { signal },
+  )
+}
+
+export function reparseDocument(
+  gameId: string,
+  docId: string,
+  payload: DocumentReparsePayload = {},
+): Promise<DocumentReparseResponse> {
+  return apiRequest<DocumentReparseResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/documents/${encodeURIComponent(docId)}/reparse`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function createDocumentChunk(
+  gameId: string,
+  docId: string,
+  payload: ChunkCreatePayload,
+): Promise<ChunkMutationResponse> {
+  return apiRequest<ChunkMutationResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/documents/${encodeURIComponent(docId)}/chunks`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function updateChunk(
+  gameId: string,
+  chunkId: string,
+  payload: ChunkUpdatePayload,
+): Promise<ChunkMutationResponse> {
+  return apiRequest<ChunkMutationResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/chunks/${encodeURIComponent(chunkId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function deleteChunk(
+  gameId: string,
+  chunkId: string,
+): Promise<ChunkDeleteResponse> {
+  return apiRequest<ChunkDeleteResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/chunks/${encodeURIComponent(chunkId)}`,
+    { method: 'DELETE' },
   )
 }
 

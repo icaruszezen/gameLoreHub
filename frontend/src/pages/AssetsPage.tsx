@@ -63,7 +63,6 @@ import {
   cancelJob,
   isJobActive,
   listJobs,
-  triggerReindex,
   triggerVlmBatch,
   type JobItem,
   type VlmBatchResponse,
@@ -80,6 +79,7 @@ import { AssetJobsBanner } from '../components/AssetJobsBanner'
 import { AssetUploadModal } from '../components/AssetUploadModal'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
+import { useReindex } from '../context/reindexContext'
 
 const { Title, Text } = Typography
 
@@ -105,6 +105,12 @@ export function AssetsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { message, modal } = AntdApp.useApp()
   const { games, loading: gamesLoading, refreshGames } = useGames()
+  const {
+    triggeringByGame,
+    reindexCompletedNonce,
+    triggerGameReindex,
+    getVisibleReindexJob,
+  } = useReindex()
 
   const game = useMemo(
     () => (gameId ? games.find((item) => item.id === gameId) ?? null : null),
@@ -143,7 +149,6 @@ export function AssetsPage() {
   const [jobsRefreshNonce, setJobsRefreshNonce] = useState(0)
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
   const [triggeringVlm, setTriggeringVlm] = useState(false)
-  const [reindexing, setReindexing] = useState(false)
   const lastJobsSigRef = useRef('')
   const hadActiveJobRef = useRef(false)
 
@@ -205,8 +210,6 @@ export function AssetsPage() {
   const [indexedAssetCount, setIndexedAssetCount] = useState(0)
   const [indexableAssetCount, setIndexableAssetCount] = useState(0)
   const [indexStatus, setIndexStatus] = useState<IndexStatus>('uninitialized')
-  const [embeddingDim, setEmbeddingDim] = useState<number | null>(null)
-  const [globalEmbeddingDim, setGlobalEmbeddingDim] = useState<number | null>(null)
   const [entities, setEntities] = useState<EntityListItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<ApiError | null>(null)
@@ -239,7 +242,7 @@ export function AssetsPage() {
       active = false
       controller.abort()
     }
-  }, [game, gameId, reloadNonce])
+  }, [game, gameId, reloadNonce, reindexCompletedNonce])
 
   // Fetch paginated assets list (also maintains facet counts and vector index coverage).
   useEffect(() => {
@@ -276,8 +279,6 @@ export function AssetsPage() {
         setIndexedAssetCount(res.indexedAssetCount)
         setIndexableAssetCount(res.indexableAssetCount)
         setIndexStatus(res.indexStatus)
-        setEmbeddingDim(res.embeddingDim)
-        setGlobalEmbeddingDim(res.globalEmbeddingDim)
         setError(null)
         setLoading(false)
       })
@@ -309,6 +310,7 @@ export function AssetsPage() {
     page,
     pageSize,
     reloadNonce,
+    reindexCompletedNonce,
     roleFilter,
     searchMode,
     tagFilter,
@@ -367,6 +369,7 @@ export function AssetsPage() {
     gameId,
     isSemanticResultView,
     reloadNonce,
+    reindexCompletedNonce,
     roleFilter,
     semanticNonce,
     semanticQuery,
@@ -374,13 +377,13 @@ export function AssetsPage() {
     vlmFilter,
   ])
 
-  // Fetch recent background jobs & poll while any job is active.
+  // Fetch recent VLM background jobs & poll while any VLM job is active.
   useEffect(() => {
     if (!gameId || !game) return
     const controller = new AbortController()
     let active = true
 
-    listJobs(gameId, { limit: 10 }, controller.signal)
+    listJobs(gameId, { type: 'vlm_batch', limit: 10 }, controller.signal)
       .then((res) => {
         if (!active) return
         setJobs(res.items)
@@ -405,24 +408,21 @@ export function AssetsPage() {
     }
   }, [game, gameId, jobsRefreshNonce])
 
-  const hasActiveJob = useMemo(
-    () => jobs.some((j) => isJobActive(j.status)),
-    [jobs],
-  )
-  const hasActiveReindexJob = useMemo(
-    () => jobs.some((j) => j.type === 'rebuild_vectors' && isJobActive(j.status)),
-    [jobs],
-  )
   const hasActiveVlmJob = useMemo(
     () => jobs.some((j) => j.type === 'vlm_batch' && isJobActive(j.status)),
     [jobs],
   )
+  const visibleReindexJob = gameId ? getVisibleReindexJob(gameId) : null
+  const hasActiveReindexJob = Boolean(
+    visibleReindexJob && isJobActive(visibleReindexJob.status),
+  )
+  const reindexing = Boolean(gameId && triggeringByGame[gameId])
 
   useEffect(() => {
-    if (!gameId || !game || !hasActiveJob) return
+    if (!gameId || !game || !hasActiveVlmJob) return
     let active = true
     const timer = window.setInterval(() => {
-      listJobs(gameId, { limit: 10 })
+      listJobs(gameId, { type: 'vlm_batch', limit: 10 })
         .then((res) => {
           if (!active) return
           const nextSig = jobsSignature(res.items)
@@ -446,14 +446,14 @@ export function AssetsPage() {
       active = false
       window.clearInterval(timer)
     }
-  }, [game, gameId, hasActiveJob, refreshGames])
+  }, [game, gameId, hasActiveVlmJob, refreshGames])
 
   const bannerJob = useMemo(() => {
-    const activeJob = jobs.find((j) => isJobActive(j.status))
+    const activeJob = jobs.find((j) => j.type === 'vlm_batch' && isJobActive(j.status))
     if (activeJob) return activeJob
     const latest = jobs.find(
       (j) =>
-        (j.type === 'vlm_batch' || j.type === 'rebuild_vectors') &&
+        j.type === 'vlm_batch' &&
         j.id !== dismissedJobId &&
         (sessionJobIds.includes(j.id) || j.status === 'error' || j.failed > 0),
     )
@@ -744,22 +744,7 @@ export function AssetsPage() {
 
   const handleTriggerReindex = async () => {
     if (!gameId) return
-    setReindexing(true)
-    try {
-      const res = await triggerReindex(gameId)
-      trackStartedJob(res.job)
-      message.success('已启动视觉素材向量索引重建任务')
-    } catch (err: unknown) {
-      message.error(
-        err instanceof ApiError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : '启动向量索引重建失败',
-      )
-    } finally {
-      setReindexing(false)
-    }
+    await triggerGameReindex(gameId)
   }
 
   const handleConfirmBatchDelete = () => {
@@ -1128,33 +1113,18 @@ export function AssetsPage() {
         </div>
       </div>
 
-      {/* Dimension mismatch or pending vector coverage alert */}
-      {indexStatus === 'dim_mismatch' && !hasActiveReindexJob ? (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 16 }}
-          title={`视觉向量索引维度不匹配（当前库 ${embeddingDim ?? '?'} 维 / 全局配置 ${globalEmbeddingDim ?? '?'} 维）`}
-          description="切换 Embedding 模型或调整维度后，需重建当前游戏的向量索引才能恢复以文搜图与实时同步。"
-          action={
-            <Button
-              size="small"
-              type="primary"
-              loading={reindexing}
-              icon={<DatabaseZap size={13} strokeWidth={1.75} />}
-              onClick={() => void handleTriggerReindex()}
-            >
-              重建视觉向量索引
-            </Button>
-          }
-        />
-      ) : unindexedDelta > 0 && !hasActiveJob && totalAll > 0 ? (
+      {/* Pending vector coverage alert (dim_mismatch is shown globally in AppShell) */}
+      {indexStatus !== 'dim_mismatch' &&
+      unindexedDelta > 0 &&
+      !hasActiveVlmJob &&
+      !hasActiveReindexJob &&
+      totalAll > 0 ? (
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
           title={`有 ${unindexedDelta} 张已标注素材尚未写入以文搜图向量索引`}
-          description="若此前在未配置 Embedding 模型时编辑过标签、描述或实体关联，可一键补齐向量索引。"
+          description="若此前在未配置 Embedding 模型时编辑过标签、描述或实体关联，可一键补齐当前游戏全库向量索引。"
           action={
             <Button
               size="small"
@@ -1162,7 +1132,7 @@ export function AssetsPage() {
               icon={<DatabaseZap size={13} strokeWidth={1.75} />}
               onClick={() => void handleTriggerReindex()}
             >
-              重建视觉向量索引
+              重建全库向量索引
             </Button>
           }
         />

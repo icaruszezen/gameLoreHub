@@ -1,7 +1,6 @@
 import { useMemo } from 'react'
 import { useNavigate, useParams } from 'react-router'
 import {
-  Alert,
   Button,
   Card,
   Divider,
@@ -152,15 +151,6 @@ export function GameModulePlaceholderPage({
                 <Text type="secondary">画风锚点：</Text>
                 {game.artStyleAnchor}
               </Paragraph>
-            ) : null}
-
-            {game.stats.indexStatus === 'dim_mismatch' ? (
-              <Alert
-                type="warning"
-                showIcon
-                title="检测到向量维度与全局 Embedding 配置不一致"
-                description={`当前项目索引维度为 ${game.stats.embeddingDim ?? '未知'}，全局配置为 ${game.stats.globalEmbeddingDim ?? '未知'}。可在模型设置确认配置，后续接入索引重建功能后一键对齐。`}
-              />
             ) : null}
 
             <Divider style={{ margin: '4px 0' }} />

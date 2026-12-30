@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router'
 import { AppShell } from './components/AppShell'
 import { GamesProvider } from './context/GamesProvider'
 import { HeaderActionsProvider } from './context/HeaderActionsProvider'
+import { ReindexProvider } from './context/ReindexProvider'
 import { ThemeProvider } from './context/ThemeProvider'
 import { useThemeMode } from './context/themeContext'
 import { AssetsPage } from './pages/AssetsPage'
@@ -31,32 +32,34 @@ function ThemedAppRoot() {
       <AntdApp>
         <BrowserRouter>
           <GamesProvider>
-            <HeaderActionsProvider>
-              <Routes>
-                <Route element={<AppShell />}>
-                  <Route path="/" element={<HomePage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route path="/games/:gameId" element={<GameDefaultRedirect />} />
-                  <Route
-                    path="/games/:gameId/entities"
-                    element={<EntitiesPage />}
-                  />
-                  <Route
-                    path="/games/:gameId/knowledge"
-                    element={<KnowledgePage />}
-                  />
-                  <Route
-                    path="/games/:gameId/assets"
-                    element={<AssetsPage />}
-                  />
-                  <Route
-                    path="/games/:gameId/search"
-                    element={<GameModulePlaceholderPage moduleKey="search" />}
-                  />
-                  <Route path="*" element={<NotFoundPage />} />
-                </Route>
-              </Routes>
-            </HeaderActionsProvider>
+            <ReindexProvider>
+              <HeaderActionsProvider>
+                <Routes>
+                  <Route element={<AppShell />}>
+                    <Route path="/" element={<HomePage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                    <Route path="/games/:gameId" element={<GameDefaultRedirect />} />
+                    <Route
+                      path="/games/:gameId/entities"
+                      element={<EntitiesPage />}
+                    />
+                    <Route
+                      path="/games/:gameId/knowledge"
+                      element={<KnowledgePage />}
+                    />
+                    <Route
+                      path="/games/:gameId/assets"
+                      element={<AssetsPage />}
+                    />
+                    <Route
+                      path="/games/:gameId/search"
+                      element={<GameModulePlaceholderPage moduleKey="search" />}
+                    />
+                    <Route path="*" element={<NotFoundPage />} />
+                  </Route>
+                </Routes>
+              </HeaderActionsProvider>
+            </ReindexProvider>
           </GamesProvider>
         </BrowserRouter>
       </AntdApp>

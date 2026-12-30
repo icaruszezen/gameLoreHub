@@ -6,7 +6,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.assets import VectorSyncResponse
+from app.schemas.entities import UUID_LOWER_RE
+from app.schemas.games import DeleteResultResponse, IndexStatus
 from app.schemas.jobs import JobResponse
+from app.services.chunking import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 from app.services.document_parser import DocumentFormat, JsonFieldMapping
 
 DocumentCategory = Literal[
@@ -149,6 +153,34 @@ class DocumentListResponse(BaseModel):
     totalAll: int
     categoryCounts: dict[DocumentCategory, int]
     statusCounts: dict[DocumentStatus, int]
+    indexedChunkCount: int = 0
+    totalChunkCount: int = 0
+    pendingChunkCount: int = 0
+    errorChunkCount: int = 0
+    indexStatus: IndexStatus = "uninitialized"
+    embeddingModel: str | None = None
+    embeddingDim: int | None = None
+    globalEmbeddingDim: int | None = None
+
+
+class DocumentReparseRequest(BaseModel):
+    """Request body for POST /api/v1/games/{gameId}/documents/{docId}/reparse."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overwriteManual: bool = False
+    chunkSize: int = Field(default=DEFAULT_CHUNK_SIZE, ge=200, le=4000)
+    chunkOverlap: int = Field(default=DEFAULT_CHUNK_OVERLAP, ge=0, le=2000)
+    jsonMapping: JsonMappingInput | None = None
+
+
+class DocumentReparseResponse(BaseModel):
+    """Response for POST /api/v1/games/{gameId}/documents/{docId}/reparse."""
+
+    documentId: str
+    jobId: str
+    job: JobResponse
+    overwroteManualCount: int = 0
 
 
 class DocumentUploadItemResult(BaseModel):
@@ -188,6 +220,126 @@ class ChunkItemResponse(BaseModel):
     isManualEdited: bool = False
     embeddingStatus: ChunkEmbeddingStatus
     updatedAt: str
+
+
+MAX_CHUNK_CONTENT_LENGTH = 20_000
+MAX_CHUNK_LINKED_ENTITIES = 50
+
+
+def _normalize_linked_entity_ids(values: list[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if not UUID_LOWER_RE.fullmatch(cleaned):
+            raise ValueError(f"linkedEntityIds 包含非法的 UUID：{raw}")
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        normalized.append(cleaned)
+        if len(normalized) > MAX_CHUNK_LINKED_ENTITIES:
+            raise ValueError(f"单条切片最多关联 {MAX_CHUNK_LINKED_ENTITIES} 个实体")
+    return normalized
+
+
+class ChunkCreateRequest(BaseModel):
+    """Request body for POST /api/v1/games/{gameId}/documents/{docId}/chunks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    headingPath: str = Field(default="", max_length=500)
+    content: str = Field(..., min_length=1, max_length=MAX_CHUNK_CONTENT_LENGTH)
+    linkedEntityIds: list[str] = Field(default_factory=list)
+    afterChunkId: str | None = Field(default=None, max_length=64)
+
+    @field_validator("headingPath")
+    @classmethod
+    def _clean_heading_path(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("content")
+    @classmethod
+    def _clean_content(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("切片正文内容不能为空")
+        return cleaned
+
+    @field_validator("linkedEntityIds")
+    @classmethod
+    def _clean_linked_entities(cls, values: list[str]) -> list[str]:
+        return _normalize_linked_entity_ids(values)
+
+    @field_validator("afterChunkId")
+    @classmethod
+    def _clean_after_chunk_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not UUID_LOWER_RE.fullmatch(cleaned):
+            raise ValueError("afterChunkId 必须为标准小写 UUID")
+        return cleaned
+
+
+class ChunkUpdateRequest(BaseModel):
+    """Request body for PATCH /api/v1/games/{gameId}/chunks/{chunkId}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    headingPath: str | None = Field(default=None, max_length=500)
+    content: str | None = Field(default=None, min_length=1, max_length=MAX_CHUNK_CONTENT_LENGTH)
+    linkedEntityIds: list[str] | None = None
+
+    @field_validator("headingPath")
+    @classmethod
+    def _clean_heading_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()
+
+    @field_validator("content")
+    @classmethod
+    def _clean_content(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("切片正文内容不能为空")
+        return cleaned
+
+    @field_validator("linkedEntityIds")
+    @classmethod
+    def _clean_linked_entities(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        return _normalize_linked_entity_ids(values)
+
+    @model_validator(mode="after")
+    def _reject_null_and_empty_patch(self) -> ChunkUpdateRequest:
+        for field_name in ("headingPath", "content", "linkedEntityIds"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"字段 {field_name} 不允许为 null")
+        if not self.model_fields_set:
+            raise ValueError("请至少提供一个需要更新的切片字段")
+        return self
+
+
+class ChunkMutationResponse(ChunkItemResponse):
+    """Single chunk returned after manual creation or edit, including vector sync status."""
+
+    vectorSync: VectorSyncResponse | None = None
+
+
+class ChunkDeleteResponse(DeleteResultResponse):
+    """Response for DELETE /api/v1/games/{gameId}/chunks/{chunkId}."""
+
+    documentId: str
+    chunkCount: int
+    manualEditedCount: int
 
 
 class ChunkListResponse(BaseModel):

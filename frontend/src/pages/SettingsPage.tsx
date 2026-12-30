@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router'
 import {
   Alert,
   App as AntdApp,
@@ -20,7 +21,9 @@ import {
 } from 'antd'
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
+  DatabaseZap,
   PlugZap,
   RefreshCw,
   Save,
@@ -28,6 +31,7 @@ import {
 } from 'lucide-react'
 import { ApiError } from '../api/client'
 import { fetchHealth, type HealthResponse } from '../api/health'
+import { isJobActive } from '../api/jobs'
 import {
   getModelSettings,
   testModelConnectivity,
@@ -39,6 +43,7 @@ import {
 } from '../api/settings'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
+import { useReindex } from '../context/reindexContext'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -208,7 +213,29 @@ function ProbeResultAlert({
 
 export function SettingsPage() {
   const { message } = AntdApp.useApp()
-  const { refreshGames } = useGames()
+  const navigate = useNavigate()
+  const { games, refreshGames } = useGames()
+  const { jobsByGame, triggeringByGame, triggerGameReindex } = useReindex()
+  const [batchReindexing, setBatchReindexing] = useState(false)
+
+  const mismatchedGames = useMemo(
+    () => games.filter((g) => g.stats.indexStatus === 'dim_mismatch'),
+    [games],
+  )
+
+  const handleRebuildAllMismatched = async () => {
+    if (mismatchedGames.length === 0) return
+    setBatchReindexing(true)
+    try {
+      for (const game of mismatchedGames) {
+        const curJob = jobsByGame[game.id]
+        if (curJob && isJobActive(curJob.status)) continue
+        await triggerGameReindex(game.id)
+      }
+    } finally {
+      setBatchReindexing(false)
+    }
+  }
 
   const [embeddingForm] = Form.useForm<EmbeddingFormValues>()
   const [vlmForm] = Form.useForm<VlmFormValues>()
@@ -769,6 +796,90 @@ export function SettingsPage() {
                     message.info(`已填入实测维度 ${dim}，请点击「保存 Embedding 配置」生效`)
                   }}
                 />
+
+                {mismatchedGames.length > 0 ? (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginTop: 14 }}
+                    title={
+                      <Space size={8} wrap>
+                        <span>
+                          检测到 {mismatchedGames.length} 个游戏项目的向量维度与当前全局配置不一致
+                        </span>
+                      </Space>
+                    }
+                    description={
+                      <div className="glh-settings-mismatch-box">
+                        <Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginBottom: 8 }}>
+                          修改 Embedding 模型或维度后，受影响游戏的语义检索需重建向量索引（剧情切片 + 视觉素材）以恢复一致。
+                        </Text>
+                        <div className="glh-settings-mismatch-list">
+                          {mismatchedGames.map((gameItem) => {
+                            const job = jobsByGame[gameItem.id]
+                            const isRunning = Boolean(job && isJobActive(job.status))
+                            const isTriggering = Boolean(triggeringByGame[gameItem.id])
+                            return (
+                              <div key={gameItem.id} className="glh-settings-mismatch-row">
+                                <Space size={8} wrap style={{ minWidth: 0 }}>
+                                  <Text strong style={{ fontSize: 13 }}>
+                                    {gameItem.name}
+                                  </Text>
+                                  <Tag variant="outlined" className="glh-mono" style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
+                                    {gameItem.stats.embeddingDim ?? '?'} 维 → {gameItem.stats.globalEmbeddingDim ?? '?'} 维
+                                  </Tag>
+                                  <Text type="secondary" style={{ fontSize: 12 }}>
+                                    {gameItem.stats.chunkCount} 切片 · {gameItem.stats.assetCount} 素材
+                                  </Text>
+                                  {isRunning && job ? (
+                                    <Tag color="processing" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                                      重建中 {job.progress}%
+                                    </Tag>
+                                  ) : null}
+                                </Space>
+                                <Space size={6} wrap>
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    loading={isTriggering || isRunning}
+                                    icon={<DatabaseZap size={13} strokeWidth={1.75} />}
+                                    onClick={() => void triggerGameReindex(gameItem.id)}
+                                  >
+                                    {isRunning ? '重建中' : '重建向量索引'}
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    type="text"
+                                    icon={<ArrowRight size={13} strokeWidth={1.75} />}
+                                    iconPlacement="end"
+                                    onClick={() =>
+                                      navigate(`/games/${encodeURIComponent(gameItem.id)}/knowledge`)
+                                    }
+                                  >
+                                    查看文档库
+                                  </Button>
+                                </Space>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    }
+                    action={
+                      mismatchedGames.length > 1 ? (
+                        <Button
+                          size="small"
+                          type="primary"
+                          loading={batchReindexing}
+                          icon={<DatabaseZap size={13} strokeWidth={1.75} />}
+                          onClick={() => void handleRebuildAllMismatched()}
+                        >
+                          全部发起重建
+                        </Button>
+                      ) : undefined
+                    }
+                  />
+                ) : null}
               </Form>
             </Card>
 

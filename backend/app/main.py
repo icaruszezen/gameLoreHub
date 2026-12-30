@@ -24,8 +24,10 @@ from app.services.asset_vector_service import AssetVectorService
 from app.services.document_service import DocumentService
 from app.services.entity_service import EntityService
 from app.services.game_service import GameService
+from app.services.lore_vector_service import LoreVectorService
 from app.services.model_client import ModelClientService
 from app.services.model_probe import ModelProbeService
+from app.services.search_service import SearchService
 from app.services.settings_service import SettingsService
 from app.static_spa import register_spa_routes
 from app.workers.job_manager import JobManager
@@ -60,11 +62,24 @@ def create_app(
         settings_service=settings_service,
         model_client=model_client_service,
     )
+    lore_vector_service = LoreVectorService(
+        global_db=global_db,
+        context_manager=context_manager,
+        model_client=model_client_service,
+    )
+    search_service = SearchService(
+        global_db=global_db,
+        context_manager=context_manager,
+        settings_service=settings_service,
+        model_client=model_client_service,
+        asset_vector_service=asset_vector_service,
+    )
     job_manager = JobManager(
         global_db=global_db,
         context_manager=context_manager,
         model_client=model_client_service,
         vector_service=asset_vector_service,
+        lore_vector_service=lore_vector_service,
     )
     game_service = GameService(
         global_db=global_db,
@@ -88,6 +103,8 @@ def create_app(
     document_service = DocumentService(
         global_db=global_db,
         context_manager=context_manager,
+        settings_service=settings_service,
+        lore_vector_service=lore_vector_service,
         job_manager=job_manager,
         max_document_size_bytes=active_settings.max_document_size_bytes,
     )
@@ -125,6 +142,8 @@ def create_app(
     application.state.model_probe_service = model_probe_service
     application.state.model_client_service = model_client_service
     application.state.asset_vector_service = asset_vector_service
+    application.state.lore_vector_service = lore_vector_service
+    application.state.search_service = search_service
     application.state.job_manager = job_manager
     application.state.game_service = game_service
     application.state.entity_service = entity_service

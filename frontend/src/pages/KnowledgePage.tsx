@@ -22,13 +22,17 @@ import {
   AlertCircle,
   BookText,
   Clock,
+  DatabaseZap,
   Download,
+  FilePlus2,
   FileText,
   FileUp,
   Layers,
   LoaderCircle,
   Pencil,
+  Plus,
   RefreshCw,
+  RotateCw,
   Search,
   Trash2,
 } from 'lucide-react'
@@ -37,6 +41,7 @@ import { ApiError } from '../api/client'
 import {
   ACCEPTED_DOCUMENT_EXTENSIONS,
   CHUNK_EMBEDDING_STATUS_LABELS,
+  deleteChunk,
   deleteDocument,
   DOCUMENT_CATEGORY_LABELS,
   DOCUMENT_CATEGORY_LIST,
@@ -49,24 +54,32 @@ import {
   uploadDocuments,
   type ChunkItem,
   type ChunkListResponse,
+  type ChunkMutationResponse,
   type DocumentCategory,
   type DocumentDetail,
   type DocumentItem,
   type DocumentListResponse,
+  type DocumentReparseResponse,
   type DocumentStatus,
   type DocumentUploadResponse,
 } from '../api/documents'
+import { listEntities, type EntityListItem } from '../api/entities'
 import {
   cancelJob,
   isJobActive,
   listJobs,
   type JobItem,
 } from '../api/jobs'
+import type { LoreSearchHit } from '../api/search'
+import { ChunkEditDrawer } from '../components/ChunkEditDrawer'
 import { DocumentEditModal } from '../components/DocumentEditModal'
 import { DocumentJobsBanner } from '../components/DocumentJobsBanner'
+import { DocumentReparseModal } from '../components/DocumentReparseModal'
 import { DocumentUploadModal } from '../components/DocumentUploadModal'
+import { LoreSearchDrawer } from '../components/LoreSearchDrawer'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
+import { useReindex } from '../context/reindexContext'
 
 const { Title, Text } = Typography
 
@@ -114,6 +127,12 @@ export function KnowledgePage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { message, modal } = AntdApp.useApp()
   const { games, loading: gamesLoading, refreshGames } = useGames()
+  const {
+    triggeringByGame,
+    reindexCompletedNonce,
+    triggerGameReindex,
+    getVisibleReindexJob,
+  } = useReindex()
 
   const game = useMemo(
     () => (gameId ? games.find((item) => item.id === gameId) ?? null : null),
@@ -132,11 +151,25 @@ export function KnowledgePage() {
     useState<DocumentCategory>('worldview')
   const [quickUploading, setQuickUploading] = useState(false)
 
-  // Modal state.
+  // Modal & drawer state.
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [uploadModalSession, setUploadModalSession] = useState(0)
   const [uploadModalFiles, setUploadModalFiles] = useState<File[]>([])
   const [editModalOpen, setEditModalOpen] = useState(false)
+  const [reparseModalOpen, setReparseModalOpen] = useState(false)
+  const [reparseModalSession, setReparseModalSession] = useState(0)
+  const [chunkDrawerOpen, setChunkDrawerOpen] = useState(false)
+  const [chunkDrawerSession, setChunkDrawerSession] = useState(0)
+  const [editingChunk, setEditingChunk] = useState<ChunkItem | null>(null)
+  const [insertAfterChunk, setInsertAfterChunk] = useState<ChunkItem | null>(null)
+  const [loreSearchOpen, setLoreSearchOpen] = useState(false)
+
+  // Highlighted chunk target when jumping from LoreSearchDrawer or creating a chunk.
+  const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null)
+  const [pendingJump, setPendingJump] = useState<{ docId: string; page: number } | null>(null)
+
+  // Same-game entities directory for linked entity display & chunk drawer selector.
+  const [entities, setEntities] = useState<EntityListItem[]>([])
 
   // Document list remote state.
   const [docsReloadNonce, setDocsReloadNonce] = useState(0)
@@ -186,6 +219,14 @@ export function KnowledgePage() {
     setUploadModalOpen(false)
     setUploadModalFiles([])
     setEditModalOpen(false)
+    setReparseModalOpen(false)
+    setChunkDrawerOpen(false)
+    setEditingChunk(null)
+    setInsertAfterChunk(null)
+    setLoreSearchOpen(false)
+    setHighlightedChunkId(null)
+    setPendingJump(null)
+    setEntities([])
     setDocListData(null)
     setDocsLoadedKey(null)
     setDocsError(null)
@@ -214,6 +255,32 @@ export function KnowledgePage() {
       }
     }
   }, [])
+
+  // Load current game's entities for chunk linked-entity labels and editor.
+  useEffect(() => {
+    if (!gameId || !game) return
+    const controller = new AbortController()
+    let active = true
+    listEntities(gameId, undefined, controller.signal)
+      .then((res) => {
+        if (active) setEntities(res.items)
+      })
+      .catch(() => {
+        // Non-blocking: chunks still render cleanly if entity directory fails.
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [gameId, game, docsReloadNonce])
+
+  const entityMap = useMemo(() => {
+    const map = new Map<string, EntityListItem>()
+    for (const entity of entities) {
+      map.set(entity.id, entity)
+    }
+    return map
+  }, [entities])
 
   // Debounce left-pane document search.
   useEffect(() => {
@@ -245,21 +312,38 @@ export function KnowledgePage() {
     [searchParams, setSearchParams],
   )
 
-  const openUploadModal = useCallback(
-    (initialFiles: File[] = []) => {
-      setUploadModalFiles(initialFiles)
-      setUploadModalSession((n) => n + 1)
-      setUploadModalOpen(true)
-    },
-    [],
-  )
+  const openUploadModal = useCallback((initialFiles: File[] = []) => {
+    setUploadModalFiles(initialFiles)
+    setUploadModalSession((n) => n + 1)
+    setUploadModalOpen(true)
+  }, [])
 
-  // Register top header action button.
+  const openCreateChunkDrawer = useCallback((afterChunk: ChunkItem | null = null) => {
+    setEditingChunk(null)
+    setInsertAfterChunk(afterChunk)
+    setChunkDrawerSession((n) => n + 1)
+    setChunkDrawerOpen(true)
+  }, [])
+
+  const openEditChunkDrawer = useCallback((chunk: ChunkItem) => {
+    setEditingChunk(chunk)
+    setInsertAfterChunk(null)
+    setChunkDrawerSession((n) => n + 1)
+    setChunkDrawerOpen(true)
+  }, [])
+
+  // Register top header action buttons.
   const headerActionsNode = useMemo(() => {
     if (!game) return null
     return (
       <Space size={8}>
-        <Tooltip title="刷新文档列表">
+        <Button
+          icon={<Search size={15} strokeWidth={1.75} />}
+          onClick={() => setLoreSearchOpen(true)}
+        >
+          剧情检索
+        </Button>
+        <Tooltip title="刷新文档与索引状态">
           <Button
             icon={<RefreshCw size={15} strokeWidth={1.75} />}
             onClick={() => {
@@ -285,7 +369,7 @@ export function KnowledgePage() {
   // Fetch document list.
   const docsRequestKey =
     gameId && game
-      ? `${gameId}:${categoryFilter}:${onlyErrors}:${debouncedDocQuery}:${docsReloadNonce}`
+      ? `${gameId}:${categoryFilter}:${onlyErrors}:${debouncedDocQuery}:${docsReloadNonce}:${reindexCompletedNonce}`
       : null
   const docsLoading = Boolean(docsRequestKey && docsLoadedKey !== docsRequestKey)
 
@@ -333,7 +417,12 @@ export function KnowledgePage() {
     setChunkSearchInput('')
     setDebouncedChunkQuery('')
     setChunkHeadingFilter(null)
-    setChunkPage(1)
+    const nextPage =
+      pendingJump && pendingJump.docId === selectedDocId ? pendingJump.page : 1
+    if (pendingJump) {
+      setPendingJump(null)
+    }
+    setChunkPage(nextPage)
     setJsonOriginalView('parsed')
     setDocDetail(null)
     setDetailLoadedKey(null)
@@ -346,7 +435,7 @@ export function KnowledgePage() {
   // Fetch selected document detail.
   const detailRequestKey =
     gameId && game && selectedDocId
-      ? `${gameId}:${selectedDocId}:${detailReloadNonce}`
+      ? `${gameId}:${selectedDocId}:${detailReloadNonce}:${reindexCompletedNonce}`
       : null
   const detailLoading = Boolean(detailRequestKey && detailLoadedKey !== detailRequestKey)
 
@@ -383,7 +472,7 @@ export function KnowledgePage() {
   // Fetch paginated chunks for the selected document.
   const chunksRequestKey =
     gameId && game && selectedDocId
-      ? `${gameId}:${selectedDocId}:${debouncedChunkQuery}:${chunkHeadingFilter ?? ''}:${chunkPage}:${chunkPageSize}:${detailReloadNonce}`
+      ? `${gameId}:${selectedDocId}:${debouncedChunkQuery}:${chunkHeadingFilter ?? ''}:${chunkPage}:${chunkPageSize}:${detailReloadNonce}:${reindexCompletedNonce}`
       : null
   const chunksLoading = Boolean(chunksRequestKey && chunksLoadedKey !== chunksRequestKey)
 
@@ -405,6 +494,10 @@ export function KnowledgePage() {
     )
       .then((res) => {
         if (!active) return
+        if (res.items.length === 0 && res.total > 0 && chunkPage > 1) {
+          setChunkPage(Math.max(1, Math.ceil(res.total / chunkPageSize)))
+          return
+        }
         setChunksData(res)
         setChunksError(null)
         setChunksLoadedKey(chunksRequestKey)
@@ -434,6 +527,21 @@ export function KnowledgePage() {
     chunkPage,
     chunkPageSize,
   ])
+
+  // Scroll highlighted chunk into view once rendered.
+  useEffect(() => {
+    if (!highlightedChunkId || !chunksData) return
+    const exists = chunksData.items.some((item) => item.id === highlightedChunkId)
+    if (!exists) return
+    const el = document.querySelector(`[data-chunk-id="${highlightedChunkId}"]`)
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedChunkId((prev) => (prev === highlightedChunkId ? null : prev))
+    }, 3200)
+    return () => window.clearTimeout(clearTimer)
+  }, [highlightedChunkId, chunksData])
 
   // Poll per-game doc_ingest background jobs.
   useEffect(() => {
@@ -523,6 +631,91 @@ export function KnowledgePage() {
     [refreshGames, selectDocument],
   )
 
+  const handleReparsed = useCallback(
+    async (res: DocumentReparseResponse) => {
+      setSessionJobIds((prev) =>
+        prev.includes(res.jobId) ? prev : [res.jobId, ...prev],
+      )
+      setDismissedJobId(null)
+      setJobs((prev) => [res.job, ...prev.filter((item) => item.id !== res.job.id)])
+      message.success(
+        res.overwroteManualCount > 0
+          ? `已启动重新解析任务（将覆盖 ${res.overwroteManualCount} 条手工精修切片）`
+          : '已启动重新解析任务，完成后将自动刷新切片与索引',
+      )
+      setDocsReloadNonce((n) => n + 1)
+      setDetailReloadNonce((n) => n + 1)
+      setJobsRefreshNonce((n) => n + 1)
+    },
+    [message],
+  )
+
+  const handleChunkSaved = useCallback(
+    async (saved: ChunkMutationResponse, isCreate: boolean) => {
+      if (isCreate) {
+        const targetPage = Math.floor(saved.seqIndex / chunkPageSize) + 1
+        setChunkSearchInput('')
+        setDebouncedChunkQuery('')
+        setChunkHeadingFilter(null)
+        setChunkPage(targetPage)
+        setHighlightedChunkId(saved.id)
+      }
+      setDocsReloadNonce((n) => n + 1)
+      setDetailReloadNonce((n) => n + 1)
+      await refreshGames()
+    },
+    [chunkPageSize, refreshGames],
+  )
+
+  const handleDeleteChunk = useCallback(
+    (target: ChunkItem) => {
+      if (!gameId) return
+      modal.confirm({
+        title: `删除切片 #${target.seqIndex + 1}？`,
+        content:
+          '将永久删除该条切片并同步移除其 FTS5 分词与向量索引，其余切片序号会自动重新连续排列。',
+        okText: '确认删除',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: async () => {
+          try {
+            await deleteChunk(gameId, target.id)
+            message.success(`已删除切片 #${target.seqIndex + 1}`)
+            if (editingChunk?.id === target.id) {
+              setChunkDrawerOpen(false)
+              setEditingChunk(null)
+            }
+            setDocsReloadNonce((n) => n + 1)
+            setDetailReloadNonce((n) => n + 1)
+            await refreshGames()
+          } catch (err) {
+            message.error(err instanceof ApiError ? err.message : '删除切片失败')
+          }
+        },
+      })
+    },
+    [editingChunk, gameId, message, modal, refreshGames],
+  )
+
+  const handleLocateSearchHit = useCallback(
+    (hit: LoreSearchHit) => {
+      setLoreSearchOpen(false)
+      setRightViewMode('chunks')
+      setChunkSearchInput('')
+      setDebouncedChunkQuery('')
+      setChunkHeadingFilter(null)
+      const targetPage = Math.floor(hit.seqIndex / chunkPageSize) + 1
+      if (hit.documentId === selectedDocId) {
+        setChunkPage(targetPage)
+      } else {
+        setPendingJump({ docId: hit.documentId, page: targetPage })
+        selectDocument(hit.documentId)
+      }
+      setHighlightedChunkId(hit.chunkId)
+    },
+    [chunkPageSize, selectDocument, selectedDocId],
+  )
+
   const handleFlushDroppedBatch = useCallback(
     async (droppedFiles: File[]) => {
       if (!gameId || droppedFiles.length === 0) return
@@ -600,7 +793,7 @@ export function KnowledgePage() {
     if (!gameId) return
     modal.confirm({
       title: `删除文档「${target.title}」？`,
-      content: `将永久删除该文档及其全部 ${target.chunkCount} 条切片和 rawDocs 原始备份文件，此操作不可撤销。`,
+      content: `将永久删除该文档及其全部 ${target.chunkCount} 条切片、索引记录和 rawDocs 原始备份文件，此操作不可撤销。`,
       okText: '确认删除',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -640,10 +833,7 @@ export function KnowledgePage() {
   if (!gameId || !game) {
     return (
       <div className="glh-page">
-        <Empty
-          description="未找到对应的游戏项目"
-          style={{ padding: '56px 0' }}
-        >
+        <Empty description="未找到对应的游戏项目" style={{ padding: '56px 0' }}>
           <Button type="primary" onClick={() => navigate('/')}>
             返回游戏项目大厅
           </Button>
@@ -655,6 +845,13 @@ export function KnowledgePage() {
   const categoryCounts = docListData?.categoryCounts ?? EMPTY_CATEGORY_COUNTS
   const statusCounts = docListData?.statusCounts ?? EMPTY_STATUS_COUNTS
   const totalAllDocs = docListData?.totalAll ?? 0
+  const totalChunkCount = docListData?.totalChunkCount ?? 0
+  const indexedChunkCount = docListData?.indexedChunkCount ?? 0
+  const unindexedChunkCount = Math.max(0, totalChunkCount - indexedChunkCount)
+  const docIndexStatus = docListData?.indexStatus ?? game.stats.indexStatus
+  const activeReindexJob = getVisibleReindexJob(gameId)
+  const hasActiveReindex = Boolean(activeReindexJob && isJobActive(activeReindexJob.status))
+  const isTriggeringReindex = Boolean(triggeringByGame[gameId])
 
   const renderStatusBadge = (status: DocumentStatus) => {
     if (status === 'ready') {
@@ -706,9 +903,14 @@ export function KnowledgePage() {
         : chunk.embeddingStatus === 'error'
           ? 'error'
           : 'default'
+    const isHighlighted = highlightedChunkId === chunk.id
 
     return (
-      <article key={chunk.id} className="glh-chunk-card">
+      <article
+        key={chunk.id}
+        data-chunk-id={chunk.id}
+        className={`glh-chunk-card${isHighlighted ? ' glh-chunk-card--highlighted' : ''}`}
+      >
         <div className="glh-chunk-card-header">
           <div className="glh-chunk-card-heading">
             <span className="glh-chunk-seq glh-mono">#{chunk.seqIndex + 1}</span>
@@ -735,10 +937,73 @@ export function KnowledgePage() {
             <Tag color={embTagColor} variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
               {CHUNK_EMBEDDING_STATUS_LABELS[chunk.embeddingStatus]}
             </Tag>
+            <Space size={2} className="glh-chunk-card-actions">
+              <Tooltip title="精修切片">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label={`精修切片 ${chunk.seqIndex + 1}`}
+                  icon={<Pencil size={13} strokeWidth={1.75} />}
+                  onClick={() => openEditChunkDrawer(chunk)}
+                />
+              </Tooltip>
+              <Tooltip title="在此切片后方插入新切片">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label={`在切片 ${chunk.seqIndex + 1} 后插入`}
+                  icon={<Plus size={13} strokeWidth={1.75} />}
+                  onClick={() => openCreateChunkDrawer(chunk)}
+                />
+              </Tooltip>
+              <Tooltip title="删除切片">
+                <Button
+                  type="text"
+                  size="small"
+                  danger
+                  aria-label={`删除切片 ${chunk.seqIndex + 1}`}
+                  icon={<Trash2 size={13} strokeWidth={1.75} />}
+                  onClick={() => handleDeleteChunk(chunk)}
+                />
+              </Tooltip>
+            </Space>
           </Space>
         </div>
 
         <div className="glh-chunk-card-body">{chunk.content}</div>
+
+        {chunk.linkedEntityIds.length > 0 ? (
+          <div className="glh-chunk-card-entities">
+            <Text type="secondary" style={{ fontSize: 11.5 }}>
+              关联实体：
+            </Text>
+            <Space size={4} wrap>
+              {chunk.linkedEntityIds.map((eid) => {
+                const entity = entityMap.get(eid)
+                return (
+                  <Tag
+                    key={eid}
+                    variant="outlined"
+                    style={{
+                      marginInlineEnd: 0,
+                      fontSize: 11.5,
+                      cursor: entity ? 'pointer' : 'default',
+                    }}
+                    onClick={() => {
+                      if (entity) {
+                        navigate(
+                          `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(eid)}`,
+                        )
+                      }
+                    }}
+                  >
+                    {entity ? entity.name : eid.slice(0, 8)}
+                  </Tag>
+                )
+              })}
+            </Space>
+          </div>
+        ) : null}
       </article>
     )
   }
@@ -771,7 +1036,7 @@ export function KnowledgePage() {
 
       <div className="glh-knowledge-shell">
         <Splitter className="glh-knowledge-splitter">
-          {/* Left Pane: Category directory, quick batch Upload.Dragger, and document list */}
+          {/* Left Pane: Category directory, quick batch Upload.Dragger, index coverage, and doc list */}
           <Splitter.Panel defaultSize="33%" min="270px" max="48%">
             <div className="glh-knowledge-left">
               <div className="glh-knowledge-categories">
@@ -798,12 +1063,55 @@ export function KnowledgePage() {
                 ))}
               </div>
 
+              {totalChunkCount > 0 ? (
+                <div className="glh-knowledge-index-strip">
+                  <Space size={6} align="center" wrap>
+                    <DatabaseZap
+                      size={13}
+                      strokeWidth={1.75}
+                      style={{ color: 'var(--glh-text-secondary)' }}
+                    />
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      切片向量：{indexedChunkCount} / {totalChunkCount}
+                      {docListData?.embeddingDim ? `（${docListData.embeddingDim} 维）` : ''}
+                    </Text>
+                    {docIndexStatus === 'dim_mismatch' ? (
+                      <Tag color="warning" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                        维度冲突
+                      </Tag>
+                    ) : unindexedChunkCount > 0 ? (
+                      <Tag variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                        待索引 {unindexedChunkCount}
+                      </Tag>
+                    ) : null}
+                  </Space>
+                  {(unindexedChunkCount > 0 || docIndexStatus === 'dim_mismatch') &&
+                  !hasActiveReindex ? (
+                    <Button
+                      size="small"
+                      type="link"
+                      loading={isTriggeringReindex}
+                      style={{ paddingInline: 4, height: 'auto', fontSize: 12 }}
+                      onClick={() => void triggerGameReindex(gameId)}
+                    >
+                      重建索引
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="glh-knowledge-left-search">
                 <Input
                   allowClear
                   size="middle"
                   value={docSearchInput}
-                  prefix={<Search size={14} strokeWidth={1.75} style={{ color: 'var(--glh-text-tertiary)' }} />}
+                  prefix={
+                    <Search
+                      size={14}
+                      strokeWidth={1.75}
+                      style={{ color: 'var(--glh-text-tertiary)' }}
+                    />
+                  }
                   placeholder="筛选文档标题或文件名..."
                   onChange={(e) => setDocSearchInput(e.target.value)}
                 />
@@ -921,6 +1229,11 @@ export function KnowledgePage() {
                             <Text type="secondary" style={{ fontSize: 12 }}>
                               · {doc.chunkCount} 切片
                             </Text>
+                            {doc.manualEditedCount > 0 ? (
+                              <Text type="warning" style={{ fontSize: 11.5 }}>
+                                · 精修 {doc.manualEditedCount}
+                              </Text>
+                            ) : null}
                           </Space>
                           {renderStatusBadge(doc.status)}
                         </div>
@@ -951,7 +1264,7 @@ export function KnowledgePage() {
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
                     description={
                       totalAllDocs === 0
-                        ? '导入 Markdown、TXT、PDF、DOCX 或 JSON 剧情设定文档后，可在此查看原文与结构化切片'
+                        ? '导入 Markdown、TXT、PDF、DOCX 或 JSON 剧情设定文档后，可在此查看原文、精修切片并测试混合检索'
                         : '请在左侧选择一篇文档查看原文与切片'
                     }
                   >
@@ -992,6 +1305,11 @@ export function KnowledgePage() {
                             {DOCUMENT_FORMAT_LABELS[docDetail.sourceFormat]}
                           </span>
                           {renderStatusBadge(docDetail.status)}
+                          {docDetail.manualEditedCount > 0 ? (
+                            <Tag color="warning" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                              含 {docDetail.manualEditedCount} 条手工精修
+                            </Tag>
+                          ) : null}
                         </Space>
                         <div className="glh-knowledge-detail-sub">
                           <Text type="secondary" style={{ fontSize: 12.5 }}>
@@ -1012,6 +1330,19 @@ export function KnowledgePage() {
                       </div>
 
                       <Space size={6} wrap>
+                        <Button
+                          size="small"
+                          disabled={
+                            docDetail.status === 'pending' || docDetail.status === 'indexing'
+                          }
+                          icon={<RotateCw size={13.5} strokeWidth={1.75} />}
+                          onClick={() => {
+                            setReparseModalSession((n) => n + 1)
+                            setReparseModalOpen(true)
+                          }}
+                        >
+                          重新解析
+                        </Button>
                         <Button
                           size="small"
                           icon={<Pencil size={13.5} strokeWidth={1.75} />}
@@ -1055,7 +1386,7 @@ export function KnowledgePage() {
                         style={{ marginTop: 12 }}
                         title={
                           docDetail.status === 'indexing'
-                            ? '后台正在解析并生成知识切片，完成后将自动刷新...'
+                            ? '后台正在解析切片并建立中文分词与向量索引，完成后将自动刷新...'
                             : '该文档正在排队等待后台解析...'
                         }
                       />
@@ -1087,9 +1418,19 @@ export function KnowledgePage() {
                         ]}
                       />
 
-                      {rightViewMode === 'original' &&
-                      docDetail.sourceFormat === 'json' &&
-                      docDetail.rawJsonText !== null ? (
+                      {rightViewMode === 'chunks' ? (
+                        <Button
+                          size="small"
+                          icon={<FilePlus2 size={14} strokeWidth={1.75} />}
+                          disabled={
+                            docDetail.status === 'pending' || docDetail.status === 'indexing'
+                          }
+                          onClick={() => openCreateChunkDrawer(null)}
+                        >
+                          新增切片
+                        </Button>
+                      ) : docDetail.sourceFormat === 'json' &&
+                        docDetail.rawJsonText !== null ? (
                         <Segmented<JsonOriginalView>
                           size="small"
                           value={jsonOriginalView}
@@ -1151,7 +1492,7 @@ export function KnowledgePage() {
                                 style={{ color: 'var(--glh-text-tertiary)' }}
                               />
                             }
-                            placeholder="筛选切片内容或标题路径..."
+                            placeholder="筛选当前文档切片..."
                             onChange={(e) => setChunkSearchInput(e.target.value)}
                           />
 
@@ -1197,7 +1538,7 @@ export function KnowledgePage() {
                               docDetail.status === 'pending' || docDetail.status === 'indexing'
                                 ? '文档正在解析切片中，请稍候...'
                                 : docDetail.chunkCount === 0
-                                  ? '当前文档暂无切片'
+                                  ? '当前文档暂无切片，可点击「新增切片」手动补充'
                                   : '当前筛选条件下未找到匹配切片'
                             }
                             style={{ padding: '48px 0' }}
@@ -1274,6 +1615,51 @@ export function KnowledgePage() {
           setDocsReloadNonce((n) => n + 1)
           message.success('文档信息已更新')
         }}
+      />
+
+      <DocumentReparseModal
+        gameId={gameId}
+        document={docDetail}
+        open={reparseModalOpen}
+        sessionKey={reparseModalSession}
+        onClose={() => setReparseModalOpen(false)}
+        onReparsed={handleReparsed}
+      />
+
+      {docDetail ? (
+        <ChunkEditDrawer
+          gameId={gameId}
+          documentId={docDetail.id}
+          documentTitle={docDetail.title}
+          open={chunkDrawerOpen}
+          sessionKey={chunkDrawerSession}
+          editingChunk={editingChunk}
+          insertAfterChunk={insertAfterChunk}
+          availableHeadingPaths={
+            chunksData?.availableHeadingPaths ?? docDetail.headingPaths ?? []
+          }
+          entities={entities}
+          onClose={() => {
+            setChunkDrawerOpen(false)
+            setEditingChunk(null)
+            setInsertAfterChunk(null)
+          }}
+          onSaved={handleChunkSaved}
+          onRequestDelete={handleDeleteChunk}
+        />
+      ) : null}
+
+      <LoreSearchDrawer
+        gameId={gameId}
+        gameName={game.name}
+        open={loreSearchOpen}
+        currentDocumentId={docDetail?.id ?? null}
+        currentDocumentTitle={docDetail?.title ?? null}
+        entities={entities}
+        reindexing={isTriggeringReindex || hasActiveReindex}
+        onTriggerReindex={() => void triggerGameReindex(gameId)}
+        onLocateChunk={handleLocateSearchHit}
+        onClose={() => setLoreSearchOpen(false)}
       />
     </div>
   )

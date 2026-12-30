@@ -63,9 +63,9 @@ export interface ListJobsQuery {
 }
 
 export const JOB_TYPE_LABELS: Record<JobType, string> = {
-  doc_ingest: '文档解析与切片',
+  doc_ingest: '文档解析与索引',
   vlm_batch: '批量语义打标（VLM）',
-  rebuild_vectors: '重建视觉向量索引',
+  rebuild_vectors: '重建全库向量索引',
 }
 
 export const JOB_STATUS_LABELS: Record<JobStatus, string> = {

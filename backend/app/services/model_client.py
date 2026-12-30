@@ -16,6 +16,7 @@ from app.errors import AppError, BadRequestError
 from app.services.image_processing import encode_image_data_uri
 from app.services.settings_service import (
     RawEmbeddingConfig,
+    RawRerankConfig,
     RawVlmConfig,
     SettingsService,
 )
@@ -24,6 +25,7 @@ logger = logging.getLogger("gamelorehub.model_client")
 
 DEFAULT_EMBEDDING_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
 DEFAULT_VLM_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+DEFAULT_RERANK_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
 
 MAX_CAPTION_LENGTH = 4000
 MAX_VLM_SUGGESTED_TAGS = 8
@@ -120,6 +122,22 @@ class VlmCaptionResult:
     caption: str
     suggested_tags: list[str]
     structured: bool
+    model: str
+
+
+@dataclass(frozen=True, slots=True)
+class RerankResultItem:
+    """Single reranked candidate index and relevance score."""
+
+    index: int
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class RerankBatchResult:
+    """Validated rerank scores returned by a compatible /rerank or /text-rerank endpoint."""
+
+    results: list[RerankResultItem]
     model: str
 
 
@@ -363,11 +381,13 @@ class ModelClientService:
         transport: httpx.AsyncBaseTransport | None = None,
         embedding_timeout: httpx.Timeout = DEFAULT_EMBEDDING_TIMEOUT,
         vlm_timeout: httpx.Timeout = DEFAULT_VLM_TIMEOUT,
+        rerank_timeout: httpx.Timeout = DEFAULT_RERANK_TIMEOUT,
     ) -> None:
         self._settings_service = settings_service
         self._transport = transport
         self._embedding_timeout = embedding_timeout
         self._vlm_timeout = vlm_timeout
+        self._rerank_timeout = rerank_timeout
 
     async def get_embedding_config(self) -> RawEmbeddingConfig:
         """Return validated Embedding configuration or raise EMBEDDING_NOT_CONFIGURED."""
@@ -390,6 +410,78 @@ class ModelClientService:
                 "尚未配置 VLM 视觉理解模型，请先前往「模型与系统设置」完成配置并保存",
             )
         return cfg
+
+    async def get_rerank_config(self) -> RawRerankConfig:
+        """Return validated Rerank endpoint configuration or raise RERANK_NOT_CONFIGURED."""
+        raw = await self._settings_service.get_raw_models_config()
+        cfg = raw.rerank
+        if not cfg.base_url.strip() or not cfg.model.strip():
+            raise ModelNotConfiguredError(
+                "rerank",
+                "尚未配置 Rerank 重排模型地址或名称，请先前往「模型与系统设置」完成配置并保存",
+            )
+        return cfg
+
+    async def rerank_documents(
+        self,
+        *,
+        query: str,
+        documents: list[str],
+        top_n: int,
+    ) -> RerankBatchResult:
+        """Rerank candidate documents via OpenAI/SiliconFlow /rerank or DashScope /text-rerank."""
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            raise BadRequestError("Rerank 查询文本不能为空", code="EMPTY_RERANK_QUERY")
+        if not documents:
+            return RerankBatchResult(results=[], model="")
+
+        cfg = await self.get_rerank_config()
+        endpoint = build_model_endpoint(
+            cfg.base_url,
+            "/rerank",
+            terminal_suffixes=("/rerank", "/text-rerank"),
+        )
+        effective_top_n = max(1, min(top_n, len(documents)))
+
+        if urlparse(endpoint).path.rstrip("/").endswith("/text-rerank"):
+            body: dict[str, Any] = {
+                "model": cfg.model,
+                "input": {
+                    "query": cleaned_query,
+                    "documents": documents,
+                },
+                "parameters": {
+                    "top_n": effective_top_n,
+                },
+            }
+        else:
+            body = {
+                "model": cfg.model,
+                "query": cleaned_query,
+                "documents": documents,
+                "top_n": effective_top_n,
+            }
+
+        response = await self._post_json(
+            target="rerank",
+            endpoint=endpoint,
+            api_key=cfg.api_key,
+            body=body,
+            timeout=self._rerank_timeout,
+        )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise UpstreamModelError(
+                "Rerank 上游响应不是合法的 JSON 格式",
+                code="INVALID_MODEL_RESPONSE",
+                details={"endpoint": endpoint, "model": cfg.model},
+            ) from exc
+
+        items = self._extract_rerank_results(payload, document_count=len(documents))
+        return RerankBatchResult(results=items[:effective_top_n], model=cfg.model)
 
     async def embed_texts(self, texts: list[str]) -> EmbeddingBatchResult:
         """Generate embedding vectors for one or more texts via OpenAI-compatible /embeddings."""
@@ -627,3 +719,71 @@ class ModelClientService:
             vectors.append(parsed_vec)
 
         return vectors
+
+    @staticmethod
+    def _extract_rerank_results(
+        payload: Any,
+        *,
+        document_count: int,
+    ) -> list[RerankResultItem]:
+        if not isinstance(payload, dict):
+            raise UpstreamModelError(
+                "Rerank 响应格式非法，期望 JSON 对象",
+                code="INVALID_MODEL_RESPONSE",
+            )
+        candidates: Any = payload.get("results")
+        if candidates is None and isinstance(payload.get("output"), dict):
+            candidates = payload["output"].get("results")
+        if candidates is None:
+            candidates = payload.get("data")
+        if not isinstance(candidates, list) or not candidates:
+            raise UpstreamModelError(
+                "Rerank 响应缺少有效的排序结果列表",
+                code="INVALID_MODEL_RESPONSE",
+            )
+
+        parsed: list[RerankResultItem] = []
+        seen_indices: set[int] = set()
+        for item in candidates:
+            if not isinstance(item, dict):
+                raise UpstreamModelError(
+                    "Rerank 响应条目格式非法",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            raw_idx = item.get("index")
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                raise UpstreamModelError(
+                    "Rerank 响应条目缺少合法的整数 index",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            if raw_idx < 0 or raw_idx >= document_count:
+                raise UpstreamModelError(
+                    f"Rerank 响应返回越界索引 {raw_idx}（候选总数 {document_count}）",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            raw_score = item.get("relevance_score")
+            if raw_score is None:
+                raw_score = item.get("score")
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                raise UpstreamModelError(
+                    "Rerank 响应条目缺少有效的相关性分值",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            score = float(raw_score)
+            if not math.isfinite(score):
+                raise UpstreamModelError(
+                    "Rerank 响应包含 NaN/Inf 非法分值",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+            if raw_idx in seen_indices:
+                continue
+            seen_indices.add(raw_idx)
+            parsed.append(RerankResultItem(index=raw_idx, score=score))
+
+        if not parsed:
+            raise UpstreamModelError(
+                "Rerank 响应未包含有效的排序条目",
+                code="INVALID_MODEL_RESPONSE",
+            )
+        parsed.sort(key=lambda entry: entry.score, reverse=True)
+        return parsed

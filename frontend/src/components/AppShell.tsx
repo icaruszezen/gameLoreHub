@@ -24,6 +24,7 @@ import {
   Sun,
   Users,
 } from 'lucide-react'
+import { GlobalReindexBanner } from './GlobalReindexBanner'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActionsValue } from '../context/headerActionsContext'
 import { useThemeMode } from '../context/themeContext'
@@ -364,6 +365,9 @@ export function AppShell() {
         </Header>
 
         <Content className="glh-content">
+          {routeCtx.section === 'game' && currentRouteGame ? (
+            <GlobalReindexBanner game={currentRouteGame} />
+          ) : null}
           <Outlet />
         </Content>
       </Layout>

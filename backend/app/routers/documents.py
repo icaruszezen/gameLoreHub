@@ -6,16 +6,22 @@ import json
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from app.errors import BadRequestError
 from app.schemas.documents import (
+    ChunkCreateRequest,
+    ChunkDeleteResponse,
     ChunkListResponse,
+    ChunkMutationResponse,
+    ChunkUpdateRequest,
     DocumentCategory,
     DocumentDetailResponse,
     DocumentListResponse,
+    DocumentReparseRequest,
+    DocumentReparseResponse,
     DocumentStatus,
     DocumentUpdateRequest,
     DocumentUploadResponse,
@@ -25,7 +31,7 @@ from app.schemas.games import DeleteResultResponse
 from app.services.chunking import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 from app.services.document_service import DocumentService
 
-router = APIRouter(prefix="/api/v1/games/{game_id}/documents", tags=["documents"])
+router = APIRouter(prefix="/api/v1/games/{game_id}", tags=["documents"])
 
 
 def _get_document_service(request: Request) -> DocumentService:
@@ -67,10 +73,10 @@ def _build_attachment_content_disposition(filename: str) -> str:
 
 
 @router.post(
-    "/upload",
+    "/documents/upload",
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_200_OK,
-    summary="批量上传知识文档（MD/TXT/PDF/DOCX/JSON，支持 JSON 字段映射，触发异步解析切片任务）",
+    summary="批量上传知识文档（MD/TXT/PDF/DOCX/JSON，触发异步解析切片与索引）",
 )
 async def upload_documents(
     game_id: str,
@@ -94,9 +100,9 @@ async def upload_documents(
 
 
 @router.get(
-    "",
+    "/documents",
     response_model=DocumentListResponse,
-    summary="查询单游戏知识文档列表（支持分类、状态与关键词筛选）",
+    summary="查询单游戏知识文档列表（含分类/状态统计与切片向量索引覆盖度）",
 )
 async def list_documents(
     game_id: str,
@@ -115,7 +121,7 @@ async def list_documents(
 
 
 @router.get(
-    "/{doc_id}",
+    "/documents/{doc_id}",
     response_model=DocumentDetailResponse,
     summary="获取单篇文档详情、原文/提取文本预览与标题层级列表",
 )
@@ -129,7 +135,7 @@ async def get_document(
 
 
 @router.patch(
-    "/{doc_id}",
+    "/documents/{doc_id}",
     response_model=DocumentDetailResponse,
     summary="更新单篇文档标题或分类",
 )
@@ -144,7 +150,7 @@ async def update_document(
 
 
 @router.delete(
-    "/{doc_id}",
+    "/documents/{doc_id}",
     response_model=DeleteResultResponse,
     summary="删除单篇文档、级联清理切片及 rawDocs 磁盘备份",
 )
@@ -158,7 +164,7 @@ async def delete_document(
 
 
 @router.get(
-    "/{doc_id}/raw",
+    "/documents/{doc_id}/raw",
     summary="下载原始上传文档文件（rawDocs 备份）",
 )
 async def download_raw_document(
@@ -178,8 +184,28 @@ async def download_raw_document(
     )
 
 
+@router.post(
+    "/documents/{doc_id}/reparse",
+    response_model=DocumentReparseResponse,
+    summary="重新解析单篇文档（默认保护手工精修切片，存在时返回 409，需显式覆盖）",
+)
+async def reparse_document(
+    game_id: str,
+    doc_id: str,
+    request: Request,
+    payload: Annotated[DocumentReparseRequest | None, Body()] = None,
+) -> DocumentReparseResponse:
+    """Reparse an existing document from rawDocs with manual-edit overwrite guard."""
+    effective_payload = payload if payload is not None else DocumentReparseRequest()
+    return await _get_document_service(request).reparse_document(
+        game_id,
+        doc_id,
+        effective_payload,
+    )
+
+
 @router.get(
-    "/{doc_id}/chunks",
+    "/documents/{doc_id}/chunks",
     response_model=ChunkListResponse,
     summary="分页查询单篇文档的知识切片列表（支持页内关键词与 headingPath 筛选）",
 )
@@ -201,3 +227,48 @@ async def list_document_chunks(
         page=page,
         page_size=page_size,
     )
+
+
+@router.post(
+    "/documents/{doc_id}/chunks",
+    response_model=ChunkMutationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="手动新增单条知识切片（支持文末追加或指定切片后方插入，并增量同步 FTS5 与向量索引）",
+)
+async def create_document_chunk(
+    game_id: str,
+    doc_id: str,
+    payload: ChunkCreateRequest,
+    request: Request,
+) -> ChunkMutationResponse:
+    """Manually add a chunk to a document, mark is_manual_edited=1, and sync FTS5/vec."""
+    return await _get_document_service(request).create_chunk(game_id, doc_id, payload)
+
+
+@router.patch(
+    "/chunks/{chunk_id}",
+    response_model=ChunkMutationResponse,
+    summary="精修单条知识切片（置 is_manual_edited=1 并增量更新 FTS5 与 sqlite-vec）",
+)
+async def update_chunk(
+    game_id: str,
+    chunk_id: str,
+    payload: ChunkUpdateRequest,
+    request: Request,
+) -> ChunkMutationResponse:
+    """Edit a single chunk and incrementally refresh its FTS5 and vector index rows."""
+    return await _get_document_service(request).update_chunk(game_id, chunk_id, payload)
+
+
+@router.delete(
+    "/chunks/{chunk_id}",
+    response_model=ChunkDeleteResponse,
+    summary="删除单条知识切片并同步清理 FTS5/向量索引及重排顺序",
+)
+async def delete_chunk(
+    game_id: str,
+    chunk_id: str,
+    request: Request,
+) -> ChunkDeleteResponse:
+    """Delete a single chunk and clean up its FTS5 and sqlite-vec entries."""
+    return await _get_document_service(request).delete_chunk(game_id, chunk_id)

@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import type { AssetItem } from './assets'
+import type { DocumentCategory } from './documents'
 import type { AssetRole, VlmStatus } from './entities'
 import type { IndexStatus } from './games'
 
@@ -9,11 +10,36 @@ export interface SearchRequestPayload {
   query: string
   mode?: SearchMode
   topK?: number
+  category?: DocumentCategory | null
+  documentId?: string | null
   entityId?: string | null
   assetRole?: AssetRole | null
   tags?: string[]
   vlmStatus?: VlmStatus | null
   useRerank?: boolean | null
+}
+
+export interface LoreSearchHit {
+  chunkId: string
+  documentId: string
+  documentTitle: string
+  documentCategory: DocumentCategory
+  seqIndex: number
+  headingPath: string
+  content: string
+  charCount: number
+  tokenEstimate: number
+  linkedEntityIds: string[]
+  isManualEdited: boolean
+  score: number
+  rrfScore: number
+  rerankScore: number | null
+  vectorRank: number | null
+  vectorScore: number | null
+  vectorDistance: number | null
+  ftsRank: number | null
+  ftsScore: number | null
+  matchedTerms: string[]
 }
 
 export interface AssetSearchHit {
@@ -31,13 +57,18 @@ export interface SearchMeta {
   globalEmbeddingDim: number | null
   indexedAssetCount: number
   totalAssetCount: number
+  indexedChunkCount: number
+  totalChunkCount: number
+  usedVector: boolean
+  usedFts: boolean
+  degradedToFts: boolean
   warning: string | null
 }
 
 export interface SearchResponse {
   query: string
   mode: SearchMode
-  lore: unknown[]
+  lore: LoreSearchHit[]
   entities: unknown[]
   assets: AssetSearchHit[]
   meta: SearchMeta

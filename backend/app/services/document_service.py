@@ -16,16 +16,23 @@ from fastapi import UploadFile
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
 from app.db.sqlite_utils import utc_now_iso
-from app.errors import AppError, BadRequestError, NotFoundError
+from app.errors import AppError, BadRequestError, ConflictError, NotFoundError
+from app.schemas.assets import VectorSyncResponse
 from app.schemas.documents import (
     DOCUMENT_CATEGORIES,
     DOCUMENT_STATUSES,
+    ChunkCreateRequest,
+    ChunkDeleteResponse,
     ChunkItemResponse,
     ChunkListResponse,
+    ChunkMutationResponse,
+    ChunkUpdateRequest,
     DocumentCategory,
     DocumentDetailResponse,
     DocumentItemResponse,
     DocumentListResponse,
+    DocumentReparseRequest,
+    DocumentReparseResponse,
     DocumentStatus,
     DocumentUpdateRequest,
     DocumentUploadItemResult,
@@ -37,6 +44,7 @@ from app.schemas.games import DeleteResultResponse
 from app.services.chunking import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
+    estimate_tokens,
     validate_chunk_params,
 )
 from app.services.document_parser import (
@@ -50,6 +58,14 @@ from app.services.document_parser import (
     parse_document_file,
 )
 from app.services.image_processing import write_bytes_atomic
+from app.services.lore_vector_service import (
+    LoreVectorService,
+    delete_chunk_fts_sync,
+    delete_chunk_vectors_sync,
+    read_chunk_vector_coverage_sync,
+    upsert_chunk_fts_sync,
+)
+from app.services.settings_service import SettingsService
 from app.workers.job_manager import DocIngestTaskSpec, JobManager
 
 logger = logging.getLogger("gamelorehub.document_service")
@@ -68,6 +84,17 @@ def validate_document_id(doc_id: str) -> str:
             details={"docId": doc_id},
         )
     return doc_id
+
+
+def validate_chunk_id(chunk_id: str) -> str:
+    """Validate canonical lowercase UUID format for a chunkId."""
+    if not isinstance(chunk_id, str) or not UUID_LOWER_RE.fullmatch(chunk_id):
+        raise BadRequestError(
+            "非法的 chunkId 格式，必须为标准小写 UUID",
+            code="INVALID_CHUNK_ID",
+            details={"chunkId": chunk_id},
+        )
+    return chunk_id
 
 
 def _build_document_raw_url(game_id: str, doc_id: str) -> str:
@@ -144,11 +171,15 @@ class DocumentService:
         *,
         global_db: GlobalDatabase,
         context_manager: GameContextManager,
+        settings_service: SettingsService,
+        lore_vector_service: LoreVectorService,
         job_manager: JobManager,
         max_document_size_bytes: int = 50 * 1024 * 1024,
     ) -> None:
         self._global_db = global_db
         self._context_manager = context_manager
+        self._settings_service = settings_service
+        self._lore_vector_service = lore_vector_service
         self._job_manager = job_manager
         self._max_document_size_bytes = max_document_size_bytes
 
@@ -431,8 +462,10 @@ class DocumentService:
         status: DocumentStatus | None = None,
         q: str | None = None,
     ) -> DocumentListResponse:
-        """List documents in a single game with category/status facet counts."""
+        """List documents in a single game with category/status counts and chunk vector coverage."""
         safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        raw_models = await self._settings_service.get_raw_models_config()
+        global_dim = raw_models.embedding.dimensions
         cleaned_q = q.strip() if q else ""
 
         def _query(conn: sqlite3.Connection) -> DocumentListResponse:
@@ -453,6 +486,7 @@ class DocumentService:
                     status_counts[st] = int(row["cnt"])
 
             total_all = sum(category_counts.values())
+            coverage = read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
 
             clauses: list[str] = []
             params: list[Any] = []
@@ -496,6 +530,14 @@ class DocumentService:
                 totalAll=total_all,
                 categoryCounts=category_counts,
                 statusCounts=status_counts,
+                indexedChunkCount=coverage.indexed_chunk_count,
+                totalChunkCount=coverage.total_chunk_count,
+                pendingChunkCount=coverage.pending_chunk_count,
+                errorChunkCount=coverage.error_chunk_count,
+                indexStatus=coverage.index_status,
+                embeddingModel=coverage.embedding_model,
+                embeddingDim=coverage.embedding_dim,
+                globalEmbeddingDim=coverage.global_embedding_dim,
             )
 
         return await ctx.run_read(_query)
@@ -856,3 +898,463 @@ class DocumentService:
             )
 
         return await ctx.run_read(_query)
+
+    async def reparse_document(
+        self,
+        game_id: str,
+        doc_id: str,
+        payload: DocumentReparseRequest,
+    ) -> DocumentReparseResponse:
+        """Reparse a document from rawDocs with strict manual-edit overwrite protection (409)."""
+        safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        safe_doc_id = validate_document_id(doc_id)
+        valid_chunk_size, valid_chunk_overlap = validate_chunk_params(
+            payload.chunkSize,
+            payload.chunkOverlap,
+        )
+        parser_mapping = (
+            payload.jsonMapping.to_parser_mapping() if payload.jsonMapping is not None else None
+        )
+
+        if await self._job_manager.is_document_ingesting(safe_game_id, safe_doc_id):
+            raise ConflictError(
+                "该文档正在后台解析中，请等待当前解析任务完成后再重试",
+                code="DOCUMENT_REPARSE_IN_PROGRESS",
+                details={"gameId": safe_game_id, "documentId": safe_doc_id},
+            )
+
+        def _check_and_prepare(
+            conn: sqlite3.Connection,
+        ) -> tuple[str, str, DocumentFormat, str, int]:
+            row = conn.execute(
+                """
+                SELECT title, source_filename, source_format, raw_path
+                FROM documents
+                WHERE id = ?
+                """,
+                (safe_doc_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"未找到文档：{safe_doc_id}",
+                    code="DOCUMENT_NOT_FOUND",
+                    details={"gameId": safe_game_id, "docId": safe_doc_id},
+                )
+
+            manual_count = int(
+                conn.execute(
+                    """
+                    SELECT COALESCE(SUM(is_manual_edited), 0)
+                    FROM chunks
+                    WHERE document_id = ?
+                    """,
+                    (safe_doc_id,),
+                ).fetchone()[0]
+            )
+            if manual_count > 0 and not payload.overwriteManual:
+                raise ConflictError(
+                    f"该文档包含 {manual_count} 条手工精修切片，默认受保护。"
+                    "如需覆盖重建，请显式勾选「覆盖手工精修切片」后重试",
+                    code="MANUAL_EDITED_CHUNKS_EXIST",
+                    details={
+                        "documentId": safe_doc_id,
+                        "manualEditedCount": manual_count,
+                    },
+                )
+
+            raw_path = str(row["raw_path"] or "")
+            storage_name = _extract_raw_storage_filename(raw_path)
+            if not storage_name:
+                raise NotFoundError(
+                    "原始文档备份缺失，无法重新解析",
+                    code="RAW_DOCUMENT_MISSING",
+                    details={"documentId": safe_doc_id},
+                )
+            raw_file = ctx.resolve_subpath("rawDocs", storage_name)
+            if not raw_file.is_file():
+                raise NotFoundError(
+                    "原始文档备份文件在磁盘上不存在，无法重新解析",
+                    code="RAW_DOCUMENT_MISSING",
+                    details={"documentId": safe_doc_id},
+                )
+
+            conn.execute(
+                """
+                UPDATE documents
+                SET status = 'pending', error_message = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (utc_now_iso(), safe_doc_id),
+            )
+            return (
+                str(row["title"]),
+                str(row["source_filename"]),
+                row["source_format"],
+                storage_name,
+                manual_count,
+            )
+
+        (
+            title,
+            source_filename,
+            source_format,
+            storage_name,
+            manual_count,
+        ) = await ctx.run_write(_check_and_prepare)
+
+        spec = DocIngestTaskSpec(
+            document_id=safe_doc_id,
+            title=title,
+            source_filename=source_filename,
+            source_format=source_format,
+            raw_filename=storage_name,
+            json_mapping=parser_mapping if source_format == "json" else None,
+            chunk_size=valid_chunk_size,
+            chunk_overlap=valid_chunk_overlap,
+            is_reparse=True,
+        )
+        job = await self._job_manager.enqueue_doc_ingest(safe_game_id, specs=[spec])
+        return DocumentReparseResponse(
+            documentId=safe_doc_id,
+            jobId=job.id,
+            job=job,
+            overwroteManualCount=manual_count if payload.overwriteManual else 0,
+        )
+
+    @staticmethod
+    def _verify_entities_exist_sync(
+        conn: sqlite3.Connection,
+        *,
+        game_id: str,
+        entity_ids: list[str],
+    ) -> None:
+        if not entity_ids:
+            return
+        placeholders = ", ".join("?" for _ in entity_ids)
+        rows = conn.execute(
+            f"SELECT id FROM entities WHERE id IN ({placeholders})",
+            entity_ids,
+        ).fetchall()
+        found = {str(r["id"]) for r in rows}
+        missing = [eid for eid in entity_ids if eid not in found]
+        if missing:
+            raise NotFoundError(
+                f"当前游戏中未找到指定的关联实体：{', '.join(missing[:5])}",
+                code="ENTITY_NOT_FOUND",
+                details={"gameId": game_id, "missingEntityIds": missing},
+            )
+
+    @staticmethod
+    def _resequence_document_chunks_sync(
+        conn: sqlite3.Connection,
+        document_id: str,
+    ) -> tuple[int, int]:
+        rows = conn.execute(
+            """
+            SELECT id, seq_index, is_manual_edited
+            FROM chunks
+            WHERE document_id = ?
+            ORDER BY seq_index ASC, id ASC
+            """,
+            (document_id,),
+        ).fetchall()
+        manual_count = 0
+        for expected_idx, row in enumerate(rows):
+            if int(row["is_manual_edited"]):
+                manual_count += 1
+            if int(row["seq_index"]) != expected_idx:
+                conn.execute(
+                    "UPDATE chunks SET seq_index = ? WHERE id = ?",
+                    (expected_idx, str(row["id"])),
+                )
+        total_count = len(rows)
+        conn.execute(
+            """
+            UPDATE documents
+            SET chunk_count = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (total_count, utc_now_iso(), document_id),
+        )
+        return total_count, manual_count
+
+    async def create_chunk(
+        self,
+        game_id: str,
+        doc_id: str,
+        payload: ChunkCreateRequest,
+    ) -> ChunkMutationResponse:
+        """Manually insert a chunk (at end or after afterChunkId) and sync FTS5 + vector."""
+        safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        safe_doc_id = validate_document_id(doc_id)
+        new_chunk_id = str(uuid.uuid4())
+        token_est = estimate_tokens(payload.content)
+        now = utc_now_iso()
+
+        def _insert(conn: sqlite3.Connection) -> None:
+            doc_row = conn.execute(
+                "SELECT id FROM documents WHERE id = ?",
+                (safe_doc_id,),
+            ).fetchone()
+            if doc_row is None:
+                raise NotFoundError(
+                    f"未找到文档：{safe_doc_id}",
+                    code="DOCUMENT_NOT_FOUND",
+                    details={"gameId": safe_game_id, "docId": safe_doc_id},
+                )
+
+            self._verify_entities_exist_sync(
+                conn,
+                game_id=safe_game_id,
+                entity_ids=payload.linkedEntityIds,
+            )
+
+            if payload.afterChunkId is not None:
+                anchor = conn.execute(
+                    """
+                    SELECT seq_index
+                    FROM chunks
+                    WHERE id = ? AND document_id = ?
+                    """,
+                    (payload.afterChunkId, safe_doc_id),
+                ).fetchone()
+                if anchor is None:
+                    raise NotFoundError(
+                        f"未找到同文档内的目标前驱切片：{payload.afterChunkId}",
+                        code="CHUNK_NOT_FOUND",
+                        details={
+                            "gameId": safe_game_id,
+                            "documentId": safe_doc_id,
+                            "afterChunkId": payload.afterChunkId,
+                        },
+                    )
+                insert_seq = int(anchor["seq_index"]) + 1
+                conn.execute(
+                    """
+                    UPDATE chunks
+                    SET seq_index = seq_index + 1
+                    WHERE document_id = ? AND seq_index >= ?
+                    """,
+                    (safe_doc_id, insert_seq),
+                )
+            else:
+                max_row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(seq_index), -1) AS max_seq
+                    FROM chunks
+                    WHERE document_id = ?
+                    """,
+                    (safe_doc_id,),
+                ).fetchone()
+                insert_seq = int(max_row["max_seq"]) + 1 if max_row is not None else 0
+
+            conn.execute(
+                """
+                INSERT INTO chunks (
+                    id, document_id, seq_index, heading_path, content,
+                    token_estimate, linked_entity_ids_json, is_manual_edited,
+                    embedding_status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'pending', ?)
+                """,
+                (
+                    new_chunk_id,
+                    safe_doc_id,
+                    insert_seq,
+                    payload.headingPath,
+                    payload.content,
+                    token_est,
+                    json.dumps(payload.linkedEntityIds, ensure_ascii=False),
+                    now,
+                ),
+            )
+            upsert_chunk_fts_sync(
+                conn,
+                chunk_id=new_chunk_id,
+                heading_path=payload.headingPath,
+                content=payload.content,
+            )
+            self._resequence_document_chunks_sync(conn, safe_doc_id)
+
+        await ctx.run_write(_insert)
+
+        vector_sync = await self._lore_vector_service.sync_chunks(
+            safe_game_id,
+            [new_chunk_id],
+            strict=False,
+        )
+
+        def _read_created(conn: sqlite3.Connection) -> ChunkItemResponse:
+            row = conn.execute(
+                """
+                SELECT
+                    id, document_id, seq_index, heading_path, content,
+                    token_estimate, linked_entity_ids_json, is_manual_edited,
+                    embedding_status, updated_at
+                FROM chunks
+                WHERE id = ?
+                """,
+                (new_chunk_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_chunk_item(row)
+
+        item = await ctx.run_read(_read_created)
+        return ChunkMutationResponse(**item.model_dump(), vectorSync=vector_sync)
+
+    async def update_chunk(
+        self,
+        game_id: str,
+        chunk_id: str,
+        payload: ChunkUpdateRequest,
+    ) -> ChunkMutationResponse:
+        """Edit a single chunk, mark is_manual_edited=1, and incrementally sync FTS5 + vector."""
+        safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        safe_chunk_id = validate_chunk_id(chunk_id)
+
+        def _update(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                """
+                SELECT
+                    id, document_id, heading_path, content,
+                    linked_entity_ids_json, embedding_status
+                FROM chunks
+                WHERE id = ?
+                """,
+                (safe_chunk_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"未找到切片：{safe_chunk_id}",
+                    code="CHUNK_NOT_FOUND",
+                    details={"gameId": safe_game_id, "chunkId": safe_chunk_id},
+                )
+
+            old_heading = str(row["heading_path"] or "")
+            old_content = str(row["content"] or "")
+            old_linked = _parse_json_str_list(row["linked_entity_ids_json"])
+            old_emb_status = str(row["embedding_status"])
+            doc_id = str(row["document_id"])
+
+            next_heading = (
+                payload.headingPath if payload.headingPath is not None else old_heading
+            )
+            next_content = payload.content if payload.content is not None else old_content
+            next_linked = (
+                payload.linkedEntityIds if payload.linkedEntityIds is not None else old_linked
+            )
+
+            if payload.linkedEntityIds is not None:
+                self._verify_entities_exist_sync(
+                    conn,
+                    game_id=safe_game_id,
+                    entity_ids=next_linked,
+                )
+
+            text_changed = (next_heading != old_heading) or (next_content != old_content)
+            needs_vector_sync = text_changed or old_emb_status != "ready"
+            next_emb_status = "pending" if needs_vector_sync else old_emb_status
+            now = utc_now_iso()
+
+            conn.execute(
+                """
+                UPDATE chunks
+                SET heading_path = ?,
+                    content = ?,
+                    token_estimate = ?,
+                    linked_entity_ids_json = ?,
+                    is_manual_edited = 1,
+                    embedding_status = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    next_heading,
+                    next_content,
+                    estimate_tokens(next_content),
+                    json.dumps(next_linked, ensure_ascii=False),
+                    next_emb_status,
+                    now,
+                    safe_chunk_id,
+                ),
+            )
+            upsert_chunk_fts_sync(
+                conn,
+                chunk_id=safe_chunk_id,
+                heading_path=next_heading,
+                content=next_content,
+            )
+            conn.execute(
+                "UPDATE documents SET updated_at = ? WHERE id = ?",
+                (now, doc_id),
+            )
+            return needs_vector_sync
+
+        needs_vector_sync = await ctx.run_write(_update)
+
+        if needs_vector_sync:
+            vector_sync = await self._lore_vector_service.sync_chunks(
+                safe_game_id,
+                [safe_chunk_id],
+                strict=False,
+            )
+        else:
+            vector_sync = VectorSyncResponse(
+                status="skipped",
+                message="切片文本未变更，已有向量索引保持有效",
+                indexedCount=0,
+                skippedCount=1,
+            )
+
+        def _read_updated(conn: sqlite3.Connection) -> ChunkItemResponse:
+            row = conn.execute(
+                """
+                SELECT
+                    id, document_id, seq_index, heading_path, content,
+                    token_estimate, linked_entity_ids_json, is_manual_edited,
+                    embedding_status, updated_at
+                FROM chunks
+                WHERE id = ?
+                """,
+                (safe_chunk_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_chunk_item(row)
+
+        item = await ctx.run_read(_read_updated)
+        return ChunkMutationResponse(**item.model_dump(), vectorSync=vector_sync)
+
+    async def delete_chunk(
+        self,
+        game_id: str,
+        chunk_id: str,
+    ) -> ChunkDeleteResponse:
+        """Delete a single chunk, clean chunks_fts + chunks_vec, and compact seq_index."""
+        safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        safe_chunk_id = validate_chunk_id(chunk_id)
+
+        def _delete(conn: sqlite3.Connection) -> tuple[str, int, int]:
+            row = conn.execute(
+                "SELECT document_id FROM chunks WHERE id = ?",
+                (safe_chunk_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(
+                    f"未找到切片：{safe_chunk_id}",
+                    code="CHUNK_NOT_FOUND",
+                    details={"gameId": safe_game_id, "chunkId": safe_chunk_id},
+                )
+            doc_id = str(row["document_id"])
+            delete_chunk_fts_sync(conn, [safe_chunk_id])
+            delete_chunk_vectors_sync(conn, [safe_chunk_id])
+            conn.execute("DELETE FROM chunks WHERE id = ?", (safe_chunk_id,))
+            total_count, manual_count = self._resequence_document_chunks_sync(conn, doc_id)
+            return doc_id, total_count, manual_count
+
+        doc_id, chunk_count, manual_count = await ctx.run_write(_delete)
+        return ChunkDeleteResponse(
+            deleted=True,
+            id=safe_chunk_id,
+            documentId=doc_id,
+            chunkCount=chunk_count,
+            manualEditedCount=manual_count,
+        )
