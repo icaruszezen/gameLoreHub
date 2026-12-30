@@ -16,6 +16,7 @@ from app.db.game_context import GameContextManager
 from app.db.global_db import GlobalDatabase
 from app.errors import register_exception_handlers
 from app.logging import configure_logging
+from app.mcp import MCP_ENDPOINT_PATH, create_mcp_server, mount_mcp_routes
 from app.middleware import RequestContextMiddleware
 from app.routers import assets, documents, entities, games, health, jobs, search
 from app.routers import settings as settings_router
@@ -108,6 +109,13 @@ def create_app(
         job_manager=job_manager,
         max_document_size_bytes=active_settings.max_document_size_bytes,
     )
+    mcp_server = create_mcp_server(
+        settings=active_settings,
+        game_service=game_service,
+        entity_service=entity_service,
+        asset_service=asset_service,
+        search_service=search_service,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -115,15 +123,17 @@ def create_app(
         context_manager.ensure_root_dir()
         frontend_ready = (active_settings.frontend_dist_dir / "index.html").is_file()
         logger.info(
-            "Starting %s v%s (env=%s, data_dir=%s, frontend_dist_ready=%s)",
+            "Starting %s v%s (env=%s, data_dir=%s, frontend_dist_ready=%s, mcp=%s)",
             active_settings.app_name,
             __version__,
             active_settings.env,
             active_settings.data_dir,
             frontend_ready,
+            MCP_ENDPOINT_PATH,
         )
         try:
-            yield
+            async with mcp_server.session_manager.run():
+                yield
         finally:
             await job_manager.shutdown()
             await context_manager.close_all()
@@ -149,6 +159,8 @@ def create_app(
     application.state.entity_service = entity_service
     application.state.asset_service = asset_service
     application.state.document_service = document_service
+    application.state.mcp_server = mcp_server
+    application.state.mcp_path = MCP_ENDPOINT_PATH
 
     if active_settings.cors_origins:
         application.add_middleware(
@@ -157,7 +169,7 @@ def create_app(
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
-            expose_headers=["X-Request-ID"],
+            expose_headers=["X-Request-ID", "Mcp-Session-Id"],
         )
 
     application.add_middleware(RequestContextMiddleware)
@@ -171,6 +183,7 @@ def create_app(
     application.include_router(assets.router)
     application.include_router(jobs.router)
     application.include_router(search.router)
+    mount_mcp_routes(application, mcp_server)
     register_spa_routes(application, active_settings.frontend_dist_dir)
 
     return application

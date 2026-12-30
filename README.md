@@ -21,7 +21,7 @@
 
 ## 技术栈
 
-- **后端**：Python + FastAPI + SQLite（WAL / FTS5 / `sqlite-vec`）+ `jieba` + Pillow + `FastMCP`
+- **后端**：Python 3.11+ + FastAPI + SQLite（WAL / FTS5 / `sqlite-vec`）+ `jieba` + Pillow + `pymupdf4llm` + `python-docx` + 官方 `mcp` SDK（`FastMCP`）
 - **前端**：React 19 + Vite + TypeScript + Ant Design 6（`antd@6`）+ `lucide-react`
 - **部署运行**：开发期前后端分离热更新；生产打包后由 FastAPI 直接托管前端静态产物，本地单进程一键启动。
 
@@ -53,6 +53,7 @@ make dev
 
 - 前端开发地址：`http://127.0.0.1:5173`（Vite 自动代理 `/api` 与 `/mcp` 至后端 `:8000`）
 - 后端健康检查：`http://127.0.0.1:8000/api/v1/health`
+- 只读 MCP 端点：`http://127.0.0.1:8000/mcp`
 
 如需分终端单独启动：
 
@@ -64,25 +65,79 @@ cd backend && uv run python -m app --reload
 cd frontend && pnpm dev
 ```
 
-### 3. 单进程生产构建与运行
+### 3. 一键打包与单进程运行（日常本地 / 内网模式）
 
 ```bash
-# 构建前端静态产物至 frontend/dist/
-make build
+# 方式 A：一键重新构建前端并启动单进程服务（推荐首次或前端改动后）
+make run
+# 等价于：python3 scripts/start.py --build
 
-# 启动单进程 FastAPI（同时托管前端页面、SPA 路由回退与 /api/v1 接口）
+# 方式 B：直接启动单进程服务（若尚未构建 frontend/dist/ 会自动补构）
 make start
+# 等价于：python3 scripts/start.py
 ```
 
-启动后直接访问 `http://127.0.0.1:8000` 即可打开完整界面，访问 `http://127.0.0.1:8000/api/v1/health` 可查看服务状态。
+单进程启动后同时提供 3 个入口：
 
-### 4. 代码检查与测试
+- **Web 管理后台**：`http://127.0.0.1:8000/`（托管 `frontend/dist/` 与 SPA 路由回退）
+- **REST API**：`http://127.0.0.1:8000/api/v1/health`
+- **只读 MCP Server**：`http://127.0.0.1:8000/mcp`（Streamable HTTP）
+
+如需局域网内共享访问，可显式指定监听地址与端口：
 
 ```bash
-make lint    # ruff + eslint
-make test    # pytest + TypeScript 类型检查
-make check   # lint + test + 前端生产构建
+python3 scripts/start.py --host 0.0.0.0 --port 8000
 ```
+
+### 4. 代码检查、测试与 MCP 端到端自检
+
+```bash
+make lint        # ruff + eslint
+make test        # pytest（含真实 MCP Client 集成测试）+ TypeScript 类型检查
+make verify-mcp  # 启动单进程生产服务并用真实 MCP Client 对 2 个隔离游戏完成端到端验收
+make check       # lint + test + 前端生产构建
+```
+
+---
+
+## 只读 MCP Server 接入指南（`/mcp`）
+
+GameLoreHub 通过官方 Python `mcp` SDK（`FastMCP`）在 `/mcp` 挂载 **无状态（stateless）Streamable HTTP 只读 MCP 服务**，供外部 Agent 或下游工具（如 Cursor、Claude Code、Toonflow）按 `gameId` 隔离查询剧情、实体与视觉参考图。
+
+### 客户端配置示例（Streamable HTTP）
+
+在支持 Streamable HTTP 的 MCP 客户端中添加如下配置（也可在 Web 界面「模型与系统设置 -> 系统运行状态」中一键复制当前地址与 JSON）：
+
+```json
+{
+  "mcpServers": {
+    "gamelorehub": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+> 若目标客户端字段为 `transport: "http"` 或直接配置 URL，将服务地址指向 `http://127.0.0.1:8000/mcp`（内网模式替换为实际 IP 与端口）即可。
+
+### 5 个只读 MCP 工具说明
+
+所有工具均声明 `readOnlyHint: true`，不会写入或修改知识库数据；所有单游戏工具强制校验标准小写 UUID 格式的 `gameId`，严格遵守一游戏一独立库物理隔离：
+
+| 工具名 | 参数 | 说明 |
+| --- | --- | --- |
+| `list_games` | 无 | 列出所有游戏项目的不可变 `gameId`、`slug`、`name`、`description`、`artStyleAnchor` 及实体/文档/切片/素材统计与索引状态 |
+| `search_lore` | `gameId`, `query`, `topK=8`, `category=None`, `useRerank=True` | 执行中文 `jieba` FTS5 + `sqlite-vec` RRF 混合检索；默认 `useRerank=True` 遵循全局 Rerank 开关；未建向量或维度不匹配时显式降级为 FTS5 并在 `meta` 中返回告警 |
+| `get_entities` | `gameId`, `query=None`, `type=None`, `entityIds=None`, `limit=20` | 查询完整实体设定卡片（性格口癖、外貌视觉锚点、扩展属性）、完整人物关系网及绑定素材清单（含原图相对路径 `filePath`）；传入不存在于当前游戏的 `entityIds` 时归入 `missingEntityIds`，零跨游戏泄露 |
+| `search_assets` | `gameId`, `query`, `topK=8`, `entityId=None`, `assetRole=None` | 以文搜图 + 实体/用途过滤，返回 `assetId`、分辨率、`tags`、`vlmCaption`、关联实体及原图下载路径 `/api/v1/games/{gameId}/assets/{assetId}/file`；向量不可用时显式降级为文本匹配并标明 `matchMode` 与 `meta.warning` |
+| `get_asset_preview` | `gameId`, `assetId` | 返回对应素材的 400px WebP 缩略图 MCP `ImageContent` 块，并附带紧凑元数据 JSON（含原图 `filePath`、尺寸、`vlmCaption` 与关联实体），便于多模态 Agent 直接核对画面细节 |
+
+### 典型外部 Agent 调用链路
+
+1. 调用 `list_games()` 获取目标游戏的 `gameId` 与整体画风锚点 `artStyleAnchor`。
+2. 并行调用 `search_lore(gameId, query)`、`get_entities(gameId, query)` 与 `search_assets(gameId, query)` 获取剧情切片、人物关系与候选参考图。
+3. 对需要核对服装/构图细节的候选素材调用 `get_asset_preview(gameId, assetId)` 查看 WebP 缩略图，确认后再通过返回的 `filePath`（`/api/v1/games/{gameId}/assets/{assetId}/file`）拉取无损原图。
 
 ---
 
@@ -91,10 +146,12 @@ make check   # lint + test + 前端生产构建
 ```text
 gameLoreHub/
 ├── AGENTS.md                   # AI 协作总入口
-├── Makefile                    # 常用安装、开发、构建与检查入口
+├── Makefile                    # 常用安装、开发、构建、单进程启动与验收入口
 ├── .env.example                # 运行时环境变量示例
 ├── scripts/
-│   └── dev.py                  # 单命令前后端联调启动脚本
+│   ├── dev.py                  # 单命令前后端热更新联调启动脚本
+│   ├── start.py                # 一键构建并启动单进程生产服务脚本
+│   └── verify_mcp.py           # 真实 MCP Client 双游戏端到端验收脚本
 ├── agents/                     # 架构、数据模型、UI 规范、接口契约与开发计划
 │   ├── architecture.md
 │   ├── dataModelAndRag.md

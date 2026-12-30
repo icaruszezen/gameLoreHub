@@ -23,6 +23,7 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Copy,
   DatabaseZap,
   PlugZap,
   RefreshCw,
@@ -46,6 +47,14 @@ import { useHeaderActions } from '../context/headerActionsContext'
 import { useReindex } from '../context/reindexContext'
 
 const { Title, Paragraph, Text } = Typography
+
+const MCP_READONLY_TOOLS = [
+  'list_games',
+  'search_lore',
+  'get_entities',
+  'search_assets',
+  'get_asset_preview',
+] as const
 
 interface ProviderPreset {
   label: string
@@ -267,6 +276,40 @@ export function SettingsPage() {
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [healthLoading, setHealthLoading] = useState(true)
   const [healthError, setHealthError] = useState<ApiError | null>(null)
+
+  const mcpEndpointUrl = useMemo(() => {
+    const path = health?.mcpPath ?? '/mcp'
+    if (typeof window === 'undefined') {
+      return `http://127.0.0.1:8000${path}`
+    }
+    return `${window.location.origin}${path}`
+  }, [health?.mcpPath])
+
+  const mcpConfigSnippet = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            gamelorehub: {
+              type: 'streamable-http',
+              url: mcpEndpointUrl,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    [mcpEndpointUrl],
+  )
+
+  const handleCopyMcpConfig = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(mcpConfigSnippet)
+      message.success('已复制 MCP 客户端接入配置')
+    } catch {
+      message.error('复制失败，请手动选中下方 JSON 内容复制')
+    }
+  }, [mcpConfigSnippet, message])
 
   const loadSettings = useCallback(async () => {
     setLoadingSettings(true)
@@ -1273,52 +1316,139 @@ export function SettingsPage() {
               description={healthError.message}
             />
           ) : (
-            <Descriptions
-              bordered
-              size="small"
-              column={{ xs: 1, sm: 2 }}
-              items={[
-                {
-                  key: 'app',
-                  label: '应用服务',
-                  children: health ? `${health.app} v${health.version}` : '-',
-                },
-                {
-                  key: 'env',
-                  label: '运行环境',
-                  children: health?.environment ?? '-',
-                },
-                {
-                  key: 'dist',
-                  label: '单进程前端产物',
-                  children: health
-                    ? health.frontendDistReady
-                      ? '已就绪（frontend/dist）'
-                      : '未构建（开发代理模式）'
-                    : '-',
-                },
-                {
-                  key: 'endpoints',
-                  label: '接口挂载点',
-                  children: (
-                    <Space size={6}>
-                      <Text code>/api/v1</Text>
-                      <Text code>/mcp</Text>
-                    </Space>
-                  ),
-                },
-                {
-                  key: 'timestamp',
-                  label: '服务端时间 (UTC)',
-                  span: 2,
-                  children: (
-                    <Text code className="glh-mono">
-                      {health?.timestamp ?? '-'}
+            <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+              <Descriptions
+                bordered
+                size="small"
+                column={{ xs: 1, sm: 2 }}
+                items={[
+                  {
+                    key: 'app',
+                    label: '应用服务',
+                    children: health ? `${health.app} v${health.version}` : '-',
+                  },
+                  {
+                    key: 'env',
+                    label: '运行环境',
+                    children: health?.environment ?? '-',
+                  },
+                  {
+                    key: 'dist',
+                    label: '单进程前端产物',
+                    children: health
+                      ? health.frontendDistReady
+                        ? '已就绪（frontend/dist）'
+                        : '未构建（开发代理模式）'
+                      : '-',
+                  },
+                  {
+                    key: 'mcpStatus',
+                    label: '只读 MCP 服务',
+                    children: health ? (
+                      <Space size={6} wrap>
+                        <Tag
+                          color={health.mcpReady ? 'success' : 'default'}
+                          style={{ marginInlineEnd: 0 }}
+                        >
+                          {health.mcpReady ? '已就绪' : '未就绪'}
+                        </Tag>
+                        <Text type="secondary">Streamable HTTP</Text>
+                      </Space>
+                    ) : (
+                      '-'
+                    ),
+                  },
+                  {
+                    key: 'endpoints',
+                    label: '接口挂载点',
+                    children: (
+                      <Space size={6} wrap>
+                        <Text code>/api/v1</Text>
+                        <Text code>{health?.mcpPath ?? '/mcp'}</Text>
+                      </Space>
+                    ),
+                  },
+                  {
+                    key: 'mcpUrl',
+                    label: 'MCP 接入地址',
+                    children: (
+                      <Text code copyable={{ text: mcpEndpointUrl }} className="glh-mono">
+                        {mcpEndpointUrl}
+                      </Text>
+                    ),
+                  },
+                  {
+                    key: 'timestamp',
+                    label: '服务端时间 (UTC)',
+                    span: 2,
+                    children: (
+                      <Text code className="glh-mono">
+                        {health?.timestamp ?? '-'}
+                      </Text>
+                    ),
+                  },
+                ]}
+              />
+
+              <div
+                style={{
+                  border: '1px solid var(--glh-border)',
+                  borderRadius: 8,
+                  padding: 14,
+                  background: 'var(--glh-canvas)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    marginBottom: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <Space size={8} wrap>
+                    <Text strong>外部 MCP 客户端接入配置</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      只读工具集（按 gameId 物理隔离）
                     </Text>
-                  ),
-                },
-              ]}
-            />
+                  </Space>
+                  <Button
+                    size="small"
+                    icon={<Copy size={13} strokeWidth={1.75} />}
+                    onClick={() => void handleCopyMcpConfig()}
+                  >
+                    复制配置
+                  </Button>
+                </div>
+
+                <Space size={[6, 6]} wrap style={{ marginBottom: 10 }}>
+                  {MCP_READONLY_TOOLS.map((toolName) => (
+                    <Tag key={toolName} className="glh-mono" style={{ marginInlineEnd: 0 }}>
+                      {toolName}
+                    </Tag>
+                  ))}
+                </Space>
+
+                <pre
+                  className="glh-mono"
+                  style={{
+                    margin: 0,
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    border: '1px solid var(--glh-border)',
+                    background: 'var(--glh-surface)',
+                    color: 'var(--glh-text)',
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    overflowX: 'auto',
+                  }}
+                >
+                  {mcpConfigSnippet}
+                </pre>
+              </div>
+            </Space>
           )}
         </Card>
       </Space>

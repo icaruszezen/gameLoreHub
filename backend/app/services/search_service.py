@@ -15,12 +15,15 @@ from app.db.global_db import GameRecord, GlobalDatabase
 from app.errors import AppError, ConflictError, NotFoundError
 from app.schemas.assets import AssetItemResponse
 from app.schemas.entities import (
+    AssetRole,
     EntityBoundAssetItem,
     EntityListItemResponse,
     EntityRelationDetailItem,
     EntitySummaryResponse,
     EntityType,
+    VlmStatus,
 )
+from app.schemas.games import IndexStatus
 from app.schemas.search import (
     AssetSearchHitResponse,
     EntityMatchSource,
@@ -259,6 +262,23 @@ class _LoreSearchOutcome:
 
 
 @dataclass(slots=True)
+class AssetSearchFallbackOutcome:
+    """Result of vector-first asset search with non-silent lexical fallback."""
+
+    hits: list[AssetSearchHitResponse]
+    used_vector: bool
+    degraded_to_lexical: bool
+    embedding_mismatch: bool
+    index_status: IndexStatus
+    embedding_model: str | None
+    embedding_dim: int | None
+    global_embedding_dim: int | None
+    indexed_asset_count: int
+    total_asset_count: int
+    warning: str | None
+
+
+@dataclass(slots=True)
 class _EntityScoreAcc:
     """Mutable score accumulator for a single entity during multi-stage search."""
 
@@ -435,94 +455,27 @@ class SearchService:
 
         # 2. Run Visual Asset search in mode == "all" (vector first, non-silent lexical fallback).
         if request.mode == "all":
-            assets_req = request.model_copy(update={"mode": "assets"})
-            fallback_reason: str | None = None
-            try:
-                assets_res = await self._asset_vector_service.search(safe_game_id, assets_req)
-                indexed_assets = assets_res.meta.indexedAssetCount
-                total_assets = assets_res.meta.totalAssetCount
-                if assets_res.meta.embeddingMismatch:
-                    embedding_mismatch = True
-                if effective_model is None and assets_res.meta.embeddingModel:
-                    effective_model = assets_res.meta.embeddingModel
-                if effective_dim is None and assets_res.meta.embeddingDim:
-                    effective_dim = assets_res.meta.embeddingDim
-
-                if indexed_assets > 0:
-                    asset_hits = [
-                        hit.model_copy(
-                            update={
-                                "matchMode": "vector",
-                                "matchedTerms": find_matched_terms(
-                                    request.query,
-                                    query_terms,
-                                    " ".join(
-                                        [
-                                            hit.asset.vlmCaption,
-                                            *hit.asset.tags,
-                                            *(b.entity.name for b in hit.asset.entities),
-                                            hit.asset.originalName,
-                                        ]
-                                    ),
-                                ),
-                            }
-                        )
-                        for hit in assets_res.assets
-                    ]
-                    used_asset_vector = True
-                elif total_assets > 0:
-                    fallback_reason = (
-                        "当前游戏视觉素材尚未写入语义向量索引，"
-                        "右栏已降级为画面描述/标签/关联实体文本匹配，"
-                        "可点击「一键重建向量索引」启用语义搜图"
-                    )
-                else:
-                    asset_warning = assets_res.meta.warning
-            except ConflictError as exc:
-                if exc.code == "EMBEDDING_DIM_MISMATCH":
-                    embedding_mismatch = True
-                    fallback_reason = (
-                        "当前游戏向量索引维度与全局 Embedding 配置不一致，"
-                        "右栏已降级为画面描述/标签/关联实体文本匹配，"
-                        "请点击「一键重建向量索引」恢复语义搜图"
-                    )
-                else:
-                    fallback_reason = (
-                        f"视觉语义向量暂不可用（{exc.message}），"
-                        "右栏已降级为画面描述/标签/关联实体文本匹配"
-                    )
-            except ModelNotConfiguredError:
-                if total_assets > 0:
-                    fallback_reason = (
-                        "尚未配置 Embedding 向量模型，"
-                        "右栏已降级为画面描述/标签/关联实体文本匹配"
-                    )
-                else:
-                    asset_warning = "尚未配置 Embedding 向量模型，且当前游戏尚无视觉素材"
-            except AppError as exc:
-                fallback_reason = (
-                    f"以文搜图语义调用失败（{exc.message}），"
-                    "右栏已降级为画面描述/标签/关联实体文本匹配"
-                )
-
-            if fallback_reason is not None:
-                assets_degraded_to_lexical = True
-                asset_warning = fallback_reason
-                if total_assets > 0:
-                    asset_hits = await ctx.run_read(
-                        lambda conn: self._search_assets_lexical_sync(
-                            conn,
-                            game_id=safe_game_id,
-                            game_record=game_record,
-                            query=request.query,
-                            query_terms=query_terms,
-                            top_k=request.topK,
-                            entity_id=request.entityId,
-                            asset_role=request.assetRole,
-                            tags=request.tags,
-                            vlm_status=request.vlmStatus,
-                        )
-                    )
+            asset_outcome = await self._search_assets_with_fallback_ctx(
+                safe_game_id=safe_game_id,
+                game_record=game_record,
+                ctx=ctx,
+                request=request,
+                query_terms=query_terms,
+                global_dim=global_dim,
+                warning_prefix="右栏已",
+            )
+            asset_hits = asset_outcome.hits
+            indexed_assets = asset_outcome.indexed_asset_count
+            total_assets = asset_outcome.total_asset_count
+            used_asset_vector = asset_outcome.used_vector
+            assets_degraded_to_lexical = asset_outcome.degraded_to_lexical
+            asset_warning = asset_outcome.warning
+            if asset_outcome.embedding_mismatch:
+                embedding_mismatch = True
+            if effective_model is None and asset_outcome.embedding_model:
+                effective_model = asset_outcome.embedding_model
+            if effective_dim is None and asset_outcome.embedding_dim:
+                effective_dim = asset_outcome.embedding_dim
 
         # 3. Run Entity + Relation Web search in mode == "all", enriched by lore & asset hits.
         entity_hits: list[EntitySearchHitResponse] = []
@@ -575,6 +528,179 @@ class SearchService:
                 assetWarning=asset_warning,
                 warning=combined_warning,
             ),
+        )
+
+    # ------------------------------------------------------------------
+    # Vector-first Visual Asset Search with Non-silent Lexical Fallback
+    # ------------------------------------------------------------------
+
+    async def search_assets_with_fallback(
+        self,
+        game_id: str,
+        *,
+        query: str,
+        top_k: int = 8,
+        entity_id: str | None = None,
+        asset_role: AssetRole | None = None,
+        tags: list[str] | None = None,
+        vlm_status: VlmStatus | None = None,
+        warning_prefix: str = "已",
+    ) -> AssetSearchFallbackOutcome:
+        """Search visual assets via assets_vec first, degrading non-silently to lexical match."""
+        safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
+        raw_models = await self._settings_service.get_raw_models_config()
+        global_dim = raw_models.embedding.dimensions
+        request = SearchRequest(
+            query=query,
+            mode="assets",
+            topK=top_k,
+            entityId=entity_id,
+            assetRole=asset_role,
+            tags=tags or [],
+            vlmStatus=vlm_status,
+        )
+        query_terms = extract_search_terms(request.query)
+        return await self._search_assets_with_fallback_ctx(
+            safe_game_id=safe_game_id,
+            game_record=game_record,
+            ctx=ctx,
+            request=request,
+            query_terms=query_terms,
+            global_dim=global_dim,
+            warning_prefix=warning_prefix,
+        )
+
+    async def _search_assets_with_fallback_ctx(
+        self,
+        *,
+        safe_game_id: str,
+        game_record: GameRecord,
+        ctx: GameContext,
+        request: SearchRequest,
+        query_terms: list[str],
+        global_dim: int | None,
+        warning_prefix: str,
+    ) -> AssetSearchFallbackOutcome:
+        def _read_asset_state(conn: sqlite3.Connection) -> tuple[Any, int]:
+            cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+            total_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+            return cov, total_cnt
+
+        coverage, total_assets = await ctx.run_read(_read_asset_state)
+        indexed_assets = coverage.indexed_asset_count
+        index_status: IndexStatus = coverage.index_status
+        embedding_mismatch = coverage.index_status == "dim_mismatch"
+        effective_model = coverage.embedding_model
+        effective_dim = coverage.embedding_dim
+
+        assets_req = request.model_copy(update={"mode": "assets"})
+        asset_hits: list[AssetSearchHitResponse] = []
+        used_asset_vector = False
+        assets_degraded_to_lexical = False
+        asset_warning: str | None = None
+        fallback_reason: str | None = None
+
+        try:
+            assets_res = await self._asset_vector_service.search(safe_game_id, assets_req)
+            indexed_assets = assets_res.meta.indexedAssetCount
+            total_assets = assets_res.meta.totalAssetCount
+            index_status = assets_res.meta.indexStatus
+            if assets_res.meta.embeddingMismatch:
+                embedding_mismatch = True
+            if assets_res.meta.embeddingModel:
+                effective_model = assets_res.meta.embeddingModel
+            if assets_res.meta.embeddingDim is not None:
+                effective_dim = assets_res.meta.embeddingDim
+
+            if indexed_assets > 0:
+                asset_hits = [
+                    hit.model_copy(
+                        update={
+                            "matchMode": "vector",
+                            "matchedTerms": find_matched_terms(
+                                request.query,
+                                query_terms,
+                                " ".join(
+                                    [
+                                        hit.asset.vlmCaption,
+                                        *hit.asset.tags,
+                                        *(b.entity.name for b in hit.asset.entities),
+                                        hit.asset.originalName,
+                                    ]
+                                ),
+                            ),
+                        }
+                    )
+                    for hit in assets_res.assets
+                ]
+                used_asset_vector = True
+            elif total_assets > 0:
+                fallback_reason = (
+                    f"当前游戏视觉素材尚未写入语义向量索引，"
+                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配，"
+                    "可点击「一键重建向量索引」启用语义搜图"
+                )
+            else:
+                asset_warning = assets_res.meta.warning
+        except ConflictError as exc:
+            if exc.code == "EMBEDDING_DIM_MISMATCH":
+                embedding_mismatch = True
+                index_status = "dim_mismatch"
+                fallback_reason = (
+                    f"当前游戏向量索引维度与全局 Embedding 配置不一致，"
+                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配，"
+                    "请点击「一键重建向量索引」恢复语义搜图"
+                )
+            else:
+                fallback_reason = (
+                    f"视觉语义向量暂不可用（{exc.message}），"
+                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配"
+                )
+        except ModelNotConfiguredError:
+            if total_assets > 0:
+                fallback_reason = (
+                    f"尚未配置 Embedding 向量模型，"
+                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配"
+                )
+            else:
+                asset_warning = "尚未配置 Embedding 向量模型，且当前游戏尚无视觉素材"
+        except AppError as exc:
+            fallback_reason = (
+                f"以文搜图语义调用失败（{exc.message}），"
+                f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配"
+            )
+
+        if fallback_reason is not None:
+            assets_degraded_to_lexical = True
+            asset_warning = fallback_reason
+            if total_assets > 0:
+                asset_hits = await ctx.run_read(
+                    lambda conn: self._search_assets_lexical_sync(
+                        conn,
+                        game_id=safe_game_id,
+                        game_record=game_record,
+                        query=request.query,
+                        query_terms=query_terms,
+                        top_k=request.topK,
+                        entity_id=request.entityId,
+                        asset_role=request.assetRole,
+                        tags=request.tags,
+                        vlm_status=request.vlmStatus,
+                    )
+                )
+
+        return AssetSearchFallbackOutcome(
+            hits=asset_hits,
+            used_vector=used_asset_vector,
+            degraded_to_lexical=assets_degraded_to_lexical,
+            embedding_mismatch=embedding_mismatch,
+            index_status=index_status,
+            embedding_model=effective_model,
+            embedding_dim=effective_dim,
+            global_embedding_dim=global_dim,
+            indexed_asset_count=indexed_assets,
+            total_asset_count=total_assets,
+            warning=asset_warning,
         )
 
     # ------------------------------------------------------------------

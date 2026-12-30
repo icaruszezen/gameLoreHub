@@ -195,6 +195,92 @@ class EntityService:
             )
         )
 
+    async def get_entities_detail(
+        self,
+        game_id: str,
+        *,
+        entity_ids: list[str] | None = None,
+        entity_type: EntityType | None = None,
+        limit: int = 20,
+    ) -> tuple[list[EntityDetailResponse], int, list[str]]:
+        """Batch-load full entity details strictly within one game's knowledge.db.
+
+        Returns `(items, total_matched, missing_entity_ids)`.
+        - When `entity_ids` is provided, preserves caller order, reports IDs absent from
+          this game in `missing_entity_ids` without cross-game leakage, and applies optional
+          `entity_type` filtering.
+        - When `entity_ids` is `None`, lists entities ordered by recency/name with optional
+          `entity_type` filtering up to `limit`.
+        """
+        safe_game_id, ctx = await self._resolve_game_context(game_id)
+        capped_limit = max(1, min(limit, 100))
+
+        deduped_ids: list[str] | None = None
+        if entity_ids is not None:
+            deduped_ids = []
+            seen: set[str] = set()
+            for raw_id in entity_ids:
+                safe_eid = validate_entity_id(raw_id.strip() if isinstance(raw_id, str) else raw_id)
+                if safe_eid not in seen:
+                    seen.add(safe_eid)
+                    deduped_ids.append(safe_eid)
+            if not deduped_ids:
+                return [], 0, []
+
+        def _load_batch(
+            conn: sqlite3.Connection,
+        ) -> tuple[list[EntityDetailResponse], int, list[str]]:
+            if deduped_ids is not None:
+                placeholders = ", ".join("?" for _ in deduped_ids)
+                existing_rows = conn.execute(
+                    f"SELECT id, type FROM entities WHERE id IN ({placeholders})",
+                    deduped_ids,
+                ).fetchall()
+                existing_types = {str(r["id"]): str(r["type"]) for r in existing_rows}
+
+                missing_ids = [eid for eid in deduped_ids if eid not in existing_types]
+                matched_ids = [
+                    eid
+                    for eid in deduped_ids
+                    if eid in existing_types
+                    and (entity_type is None or existing_types[eid] == entity_type)
+                ]
+                selected_ids = matched_ids[:capped_limit]
+                details = [
+                    self._get_entity_detail_sync(conn, game_id=safe_game_id, entity_id=eid)
+                    for eid in selected_ids
+                ]
+                return details, len(matched_ids), missing_ids
+
+            if entity_type is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id
+                    FROM entities
+                    WHERE type = ?
+                    ORDER BY updated_at DESC, name COLLATE NOCASE ASC
+                    """,
+                    (entity_type,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id
+                    FROM entities
+                    ORDER BY updated_at DESC, name COLLATE NOCASE ASC
+                    """
+                ).fetchall()
+
+            all_ids = [str(r["id"]) for r in rows]
+            selected_ids = all_ids[:capped_limit]
+            details = [
+                self._get_entity_detail_sync(conn, game_id=safe_game_id, entity_id=eid)
+                for eid in selected_ids
+            ]
+            return details, len(all_ids), []
+
+        return await ctx.run_read(_load_batch)
+
     async def update_entity(
         self,
         game_id: str,

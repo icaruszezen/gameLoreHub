@@ -35,6 +35,8 @@ def test_health_endpoint_returns_expected_payload(tmp_path: Path) -> None:
     assert body["version"] == __version__
     assert body["environment"] == "test"
     assert body["frontendDistReady"] is False
+    assert body["mcpReady"] is True
+    assert body["mcpPath"] == "/mcp"
     assert body["timestamp"].endswith("Z")
 
 

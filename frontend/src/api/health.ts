@@ -6,6 +6,8 @@ export interface HealthResponse {
   version: string
   environment: string
   frontendDistReady: boolean
+  mcpReady: boolean
+  mcpPath: string
   timestamp: string
 }
 
