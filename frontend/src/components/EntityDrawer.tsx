@@ -674,7 +674,11 @@ function EditWorkspaceBody({
         />
       </div>
 
-      <EntityAssetsPanel entity={detail} />
+      <EntityAssetsPanel
+        gameId={gameId}
+        entity={detail}
+        onAssetsChanged={handleRelationsChanged}
+      />
     </div>
   )
 }

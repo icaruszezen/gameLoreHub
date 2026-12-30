@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import uuid
 from typing import Any
 
 from app.db.game_context import GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
 from app.db.sqlite_utils import utc_now_iso
-from app.errors import NotFoundError
+from app.errors import BadRequestError, NotFoundError
+from app.schemas.entities import UUID_LOWER_RE
 from app.schemas.games import (
     DeleteResultResponse,
     GameCreateRequest,
@@ -121,6 +123,36 @@ class GameService:
         if "artStyleAnchor" in fields_set and payload.artStyleAnchor is not None:
             updates["art_style_anchor"] = payload.artStyleAnchor
         if "coverAssetId" in fields_set:
+            if payload.coverAssetId is not None:
+                if not UUID_LOWER_RE.fullmatch(payload.coverAssetId):
+                    raise BadRequestError(
+                        "非法的 coverAssetId 格式，必须为标准小写 UUID",
+                        code="INVALID_ASSET_ID",
+                        details={"coverAssetId": payload.coverAssetId},
+                    )
+                existing_record = await self._global_db.get_game(safe_id)
+                if existing_record is None:
+                    raise NotFoundError(
+                        f"未找到游戏项目：{safe_id}",
+                        code="GAME_NOT_FOUND",
+                        details={"gameId": safe_id},
+                    )
+                ctx = await self._context_manager.get_context(safe_id)
+                target_cover_id = payload.coverAssetId
+
+                def _verify_cover_exists(conn: sqlite3.Connection) -> None:
+                    row = conn.execute(
+                        "SELECT 1 FROM assets WHERE id = ?",
+                        (target_cover_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise NotFoundError(
+                            f"未找到指定的游戏封面素材：{target_cover_id}",
+                            code="ASSET_NOT_FOUND",
+                            details={"gameId": safe_id, "assetId": target_cover_id},
+                        )
+
+                await ctx.run_read(_verify_cover_exists)
             updates["cover_asset_id"] = payload.coverAssetId
 
         record = await self._global_db.update_game(safe_id, updates)

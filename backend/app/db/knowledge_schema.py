@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS assets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_assets_vlm_status ON assets(vlm_status);
+CREATE INDEX IF NOT EXISTS idx_assets_created_at ON assets(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS asset_entities (
     asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS asset_entities (
 );
 
 CREATE INDEX IF NOT EXISTS idx_asset_entities_entity ON asset_entities(entity_id);
+CREATE INDEX IF NOT EXISTS idx_asset_entities_role ON asset_entities(asset_role);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,

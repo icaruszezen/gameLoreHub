@@ -314,7 +314,8 @@ export function EntitiesPage() {
 
   const handleRelationsMutated = useCallback(async () => {
     setReloadNonce((prev) => prev + 1)
-  }, [])
+    void refreshGames()
+  }, [refreshGames])
 
   const handleConfirmDelete = useCallback(
     async (targetId: string) => {

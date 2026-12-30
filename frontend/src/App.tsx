@@ -6,6 +6,7 @@ import { GamesProvider } from './context/GamesProvider'
 import { HeaderActionsProvider } from './context/HeaderActionsProvider'
 import { ThemeProvider } from './context/ThemeProvider'
 import { useThemeMode } from './context/themeContext'
+import { AssetsPage } from './pages/AssetsPage'
 import { EntitiesPage } from './pages/EntitiesPage'
 import { GameModulePlaceholderPage } from './pages/GameModulePlaceholderPage'
 import { HomePage } from './pages/HomePage'
@@ -45,7 +46,7 @@ function ThemedAppRoot() {
                   />
                   <Route
                     path="/games/:gameId/assets"
-                    element={<GameModulePlaceholderPage moduleKey="assets" />}
+                    element={<AssetsPage />}
                   />
                   <Route
                     path="/games/:gameId/search"
