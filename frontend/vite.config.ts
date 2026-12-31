@@ -17,10 +17,14 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: backendTarget,
           changeOrigin: true,
+          timeout: 90_000,
+          proxyTimeout: 90_000,
         },
         '/mcp': {
           target: backendTarget,
           changeOrigin: true,
+          timeout: 90_000,
+          proxyTimeout: 90_000,
         },
       },
     },

@@ -41,6 +41,7 @@ const { Text } = Typography
 interface EntityFormValues {
   type: EntityType
   name: string
+  folderPath?: string
   aliases?: string[]
   faction?: string
   summary?: string
@@ -183,6 +184,20 @@ function EntityFormFields({
       </div>
 
       <Form.Item
+        name="folderPath"
+        label="目录层级路径（可选）"
+        extra="使用 / 分隔层级，例如：角色/主角团 或 场景/序章，便于在实体库按目录筛选。"
+        rules={[{ max: 300, message: '目录路径最多 300 个字符' }]}
+        style={{ marginBottom: 14 }}
+      >
+        <Input
+          disabled={disabled}
+          maxLength={300}
+          placeholder="例如：角色/主角团（留空归入根目录）"
+        />
+      </Form.Item>
+
+      <Form.Item
         name="summary"
         label={fieldConfig.summaryLabel}
         rules={[{ max: 4000, message: '简介最多 4000 个字符' }]}
@@ -310,6 +325,7 @@ function CreateFormBody({
         const created = await createEntity(gameId, {
           type: values.type,
           name: values.name.trim(),
+          folderPath: values.folderPath?.trim() ?? '',
           aliases: values.aliases ?? [],
           faction: values.faction?.trim() ?? '',
           summary: values.summary?.trim() ?? '',
@@ -350,6 +366,7 @@ function CreateFormBody({
         initialValues={{
           type: initialType,
           name: '',
+          folderPath: '',
           aliases: [],
           faction: '',
           summary: '',
@@ -426,6 +443,7 @@ function EditWorkspaceBody({
       form.setFieldsValue({
         type: item.type,
         name: item.name,
+        folderPath: item.folderPath ?? '',
         aliases: item.aliases,
         faction: item.faction,
         summary: item.summary,
@@ -445,6 +463,7 @@ function EditWorkspaceBody({
       form.setFieldsValue({
         type: initialDetail.type,
         name: initialDetail.name,
+        folderPath: initialDetail.folderPath ?? '',
         aliases: initialDetail.aliases,
         faction: initialDetail.faction,
         summary: initialDetail.summary,
@@ -517,6 +536,7 @@ function EditWorkspaceBody({
       const updated = await updateEntity(gameId, detail.id, {
         type: values.type,
         name: values.name.trim(),
+        folderPath: values.folderPath?.trim() ?? '',
         aliases: values.aliases ?? [],
         faction: values.faction?.trim() ?? '',
         summary: values.summary?.trim() ?? '',

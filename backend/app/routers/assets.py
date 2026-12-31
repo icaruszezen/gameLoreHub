@@ -74,7 +74,7 @@ def _build_inline_content_disposition(filename: str) -> str:
     "/upload",
     response_model=AssetUploadResponse,
     status_code=status.HTTP_200_OK,
-    summary="批量上传图片素材（SHA-256 去重、WebP 缩略图、可选绑定实体与标签）",
+    summary="批量上传图片素材（SHA-256 去重、WebP 缩略图、支持单文件 manifest 与批量上限校验）",
 )
 async def upload_assets(
     game_id: str,
@@ -85,6 +85,15 @@ async def upload_assets(
     note: Annotated[str, Form()] = "",
     tags: Annotated[str | None, Form()] = None,
     auto_vlm: Annotated[bool, Form(alias="autoVlm")] = False,
+    manifest: Annotated[
+        str | None,
+        Form(
+            description=(
+                "可选单文件元数据清单 JSON（数组按索引/filename 匹配，或以文件名为键的对象，"
+                "支持每张图的 bindings/entityId/tags/vlmCaption/captionSource/setAsEntityCover）"
+            )
+        ),
+    ] = None,
 ) -> AssetUploadResponse:
     """Upload one or more images into the game's isolated DAM storage."""
     parsed_tags = _parse_upload_tags(tags)
@@ -96,6 +105,7 @@ async def upload_assets(
         note=note,
         tags=parsed_tags,
         auto_vlm=auto_vlm,
+        manifest=manifest,
     )
 
 

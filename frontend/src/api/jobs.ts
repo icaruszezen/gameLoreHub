@@ -37,6 +37,7 @@ export interface JobListResponse {
 export interface VlmBatchPayload {
   assetIds?: string[]
   force?: boolean
+  overwriteManual?: boolean
   onlyFailed?: boolean
 }
 
@@ -46,6 +47,7 @@ export interface VlmBatchResponse {
   queuedCount: number
   queuedAssetIds: string[]
   skippedDoneCount: number
+  skippedProtectedCount: number
   skippedInProgressCount: number
   missingAssetIds: string[]
   message: string

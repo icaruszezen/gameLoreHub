@@ -14,6 +14,9 @@ from app.errors import BadRequestError, ConflictError, NotFoundError
 from app.schemas.entities import (
     ENTITY_TYPES,
     UUID_LOWER_RE,
+    EntityBatchUpsertItemResult,
+    EntityBatchUpsertRequest,
+    EntityBatchUpsertResponse,
     EntityBoundAssetItem,
     EntityCreateRequest,
     EntityDetailResponse,
@@ -24,10 +27,23 @@ from app.schemas.entities import (
     EntitySummaryResponse,
     EntityType,
     EntityUpdateRequest,
+    RelationBatchUpsertItemResult,
+    RelationBatchUpsertRequest,
+    RelationBatchUpsertResponse,
     RelationCreateRequest,
+    RelationListResponse,
+    _normalize_aliases,
+    _normalize_extra,
 )
 from app.schemas.games import DeleteResultResponse
 from app.services.asset_vector_service import AssetVectorService
+from app.services.folder_utils import (
+    build_folder_filter_sql,
+    build_folder_tree,
+    collect_folder_counts,
+    normalize_folder_path,
+)
+from app.services.reference_protocol import build_ref_uri
 
 
 def validate_entity_id(entity_id: str) -> str:
@@ -117,11 +133,21 @@ class EntityService:
         entity_type: EntityType | None = None,
         q: str | None = None,
         faction: str | None = None,
+        folder_path: str | None = None,
+        recursive: bool = True,
+        page: int = 1,
+        page_size: int = 50,
     ) -> EntityListResponse:
-        """List entities for a single game with optional type/q/faction filtering and counts."""
+        """List entities for a single game with filtering, folder hierarchy, and pagination."""
         safe_game_id, ctx = await self._resolve_game_context(game_id)
         cleaned_q = q.strip().casefold() if q and q.strip() else None
         cleaned_faction = faction.strip() if faction and faction.strip() else None
+        normalized_folder: str | None = None
+        if folder_path is not None:
+            try:
+                normalized_folder = normalize_folder_path(folder_path)
+            except ValueError as exc:
+                raise BadRequestError(str(exc), code="INVALID_FOLDER_PATH") from exc
 
         return await ctx.run_read(
             lambda conn: self._list_entities_sync(
@@ -130,6 +156,10 @@ class EntityService:
                 entity_type=entity_type,
                 query_lower=cleaned_q,
                 faction=cleaned_faction,
+                folder_path=normalized_folder,
+                recursive=recursive,
+                page=page,
+                page_size=page_size,
             )
         )
 
@@ -150,15 +180,16 @@ class EntityService:
             conn.execute(
                 """
                 INSERT INTO entities (
-                    id, type, name, aliases_json, faction, summary,
+                    id, type, name, folder_path, aliases_json, faction, summary,
                     personality_speech, visual_anchor, extra_json,
                     cover_asset_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entity_id,
                     payload.type,
                     payload.name,
+                    payload.folderPath,
                     json.dumps(payload.aliases, ensure_ascii=False),
                     payload.faction,
                     payload.summary,
@@ -177,6 +208,350 @@ class EntityService:
             )
 
         return await ctx.run_write(_insert)
+
+    async def batch_upsert_entities(
+        self,
+        game_id: str,
+        payload: EntityBatchUpsertRequest,
+    ) -> EntityBatchUpsertResponse:
+        """Atomically upsert up to 500 entities inside a single game's knowledge.db."""
+        safe_game_id, ctx = await self._resolve_game_context(game_id)
+        now = utc_now_iso()
+
+        def _batch_upsert(
+            conn: sqlite3.Connection,
+        ) -> tuple[EntityBatchUpsertResponse, list[str]]:
+            cover_ids = list(
+                dict.fromkeys(
+                    item.coverAssetId for item in payload.items if item.coverAssetId is not None
+                )
+            )
+            if cover_ids:
+                placeholders = ", ".join("?" for _ in cover_ids)
+                found_rows = conn.execute(
+                    f"SELECT id FROM assets WHERE id IN ({placeholders})",
+                    cover_ids,
+                ).fetchall()
+                found_covers = {str(r["id"]) for r in found_rows}
+                missing_covers = [cid for cid in cover_ids if cid not in found_covers]
+                if missing_covers:
+                    raise NotFoundError(
+                        f"未找到指定的封面素材：{missing_covers[0]}",
+                        code="ASSET_NOT_FOUND",
+                        details={"missingAssetIds": missing_covers},
+                    )
+
+            existing_rows = conn.execute(
+                """
+                SELECT
+                    id, type, name, folder_path, aliases_json, faction, summary,
+                    personality_speech, visual_anchor, extra_json,
+                    cover_asset_id, created_at, updated_at
+                FROM entities
+                """
+            ).fetchall()
+
+            by_id: dict[str, dict[str, Any]] = {}
+            by_key: dict[tuple[str, str], str] = {}
+            for row in existing_rows:
+                eid = str(row["id"])
+                state = {
+                    "id": eid,
+                    "type": str(row["type"]),
+                    "name": str(row["name"]),
+                    "folder_path": str(row["folder_path"] or ""),
+                    "aliases": _parse_json_list(row["aliases_json"]),
+                    "faction": str(row["faction"] or ""),
+                    "summary": str(row["summary"] or ""),
+                    "personality_speech": str(row["personality_speech"] or ""),
+                    "visual_anchor": str(row["visual_anchor"] or ""),
+                    "extra": _parse_json_dict(row["extra_json"]),
+                    "cover_asset_id": row["cover_asset_id"],
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                }
+                by_id[eid] = state
+                key = (state["type"], state["name"].casefold())
+                if key not in by_key:
+                    by_key[key] = eid
+
+            outcomes: list[tuple[int, str, str]] = []
+            created_count = 0
+            updated_count = 0
+            unchanged_count = 0
+            vector_refresh_entity_ids: list[str] = []
+
+            for idx, item in enumerate(payload.items):
+                fields_set = item.model_fields_set
+                lookup_key = (item.type, item.name.casefold())
+
+                target_id: str | None = None
+                if item.id is not None and item.id in by_id:
+                    target_id = item.id
+                elif lookup_key in by_key:
+                    target_id = by_key[lookup_key]
+
+                if target_id is None:
+                    new_id = item.id or str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT INTO entities (
+                            id, type, name, folder_path, aliases_json, faction, summary,
+                            personality_speech, visual_anchor, extra_json,
+                            cover_asset_id, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id,
+                            item.type,
+                            item.name,
+                            item.folderPath,
+                            json.dumps(item.aliases, ensure_ascii=False),
+                            item.faction,
+                            item.summary,
+                            item.personalitySpeech,
+                            item.visualAnchor,
+                            json.dumps(item.extra, ensure_ascii=False),
+                            item.coverAssetId,
+                            now,
+                            now,
+                        ),
+                    )
+                    by_id[new_id] = {
+                        "id": new_id,
+                        "type": item.type,
+                        "name": item.name,
+                        "folder_path": item.folderPath,
+                        "aliases": list(item.aliases),
+                        "faction": item.faction,
+                        "summary": item.summary,
+                        "personality_speech": item.personalitySpeech,
+                        "visual_anchor": item.visualAnchor,
+                        "extra": dict(item.extra),
+                        "cover_asset_id": item.coverAssetId,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    by_key[lookup_key] = new_id
+                    created_count += 1
+                    outcomes.append((idx, "created", new_id))
+                    continue
+
+                cur = by_id[target_id]
+                old_key = (cur["type"], cur["name"].casefold())
+                next_type = item.type if "type" in fields_set else cur["type"]
+                next_name = item.name if "name" in fields_set else cur["name"]
+                next_folder = (
+                    item.folderPath if "folderPath" in fields_set else cur["folder_path"]
+                )
+                if "aliases" in fields_set:
+                    if payload.mergeAliases:
+                        try:
+                            next_aliases = _normalize_aliases([*cur["aliases"], *item.aliases])
+                        except ValueError as exc:
+                            raise BadRequestError(
+                                f"第 {idx + 1} 项实体合并别名失败：{exc}",
+                                code="INVALID_ALIASES",
+                                details={"index": idx, "entityId": target_id},
+                            ) from exc
+                    else:
+                        next_aliases = list(item.aliases)
+                else:
+                    next_aliases = list(cur["aliases"])
+
+                next_faction = item.faction if "faction" in fields_set else cur["faction"]
+                next_summary = item.summary if "summary" in fields_set else cur["summary"]
+                next_personality = (
+                    item.personalitySpeech
+                    if "personalitySpeech" in fields_set
+                    else cur["personality_speech"]
+                )
+                next_visual = (
+                    item.visualAnchor
+                    if "visualAnchor" in fields_set
+                    else cur["visual_anchor"]
+                )
+                if "extra" in fields_set:
+                    if payload.mergeExtra:
+                        try:
+                            next_extra = _normalize_extra({**cur["extra"], **item.extra})
+                        except ValueError as exc:
+                            raise BadRequestError(
+                                f"第 {idx + 1} 项实体合并扩展属性失败：{exc}",
+                                code="INVALID_EXTRA",
+                                details={"index": idx, "entityId": target_id},
+                            ) from exc
+                    else:
+                        next_extra = dict(item.extra)
+                else:
+                    next_extra = dict(cur["extra"])
+
+                next_cover = (
+                    item.coverAssetId if "coverAssetId" in fields_set else cur["cover_asset_id"]
+                )
+
+                changed = any(
+                    [
+                        next_type != cur["type"],
+                        next_name != cur["name"],
+                        next_folder != cur["folder_path"],
+                        next_aliases != cur["aliases"],
+                        next_faction != cur["faction"],
+                        next_summary != cur["summary"],
+                        next_personality != cur["personality_speech"],
+                        next_visual != cur["visual_anchor"],
+                        next_extra != cur["extra"],
+                        next_cover != cur["cover_asset_id"],
+                    ]
+                )
+                if not changed:
+                    unchanged_count += 1
+                    outcomes.append((idx, "unchanged", target_id))
+                    continue
+
+                if next_name != cur["name"] or next_aliases != cur["aliases"]:
+                    vector_refresh_entity_ids.append(target_id)
+
+                conn.execute(
+                    """
+                    UPDATE entities
+                    SET type = ?,
+                        name = ?,
+                        folder_path = ?,
+                        aliases_json = ?,
+                        faction = ?,
+                        summary = ?,
+                        personality_speech = ?,
+                        visual_anchor = ?,
+                        extra_json = ?,
+                        cover_asset_id = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_type,
+                        next_name,
+                        next_folder,
+                        json.dumps(next_aliases, ensure_ascii=False),
+                        next_faction,
+                        next_summary,
+                        next_personality,
+                        next_visual,
+                        json.dumps(next_extra, ensure_ascii=False),
+                        next_cover,
+                        now,
+                        target_id,
+                    ),
+                )
+                cur.update(
+                    {
+                        "type": next_type,
+                        "name": next_name,
+                        "folder_path": next_folder,
+                        "aliases": next_aliases,
+                        "faction": next_faction,
+                        "summary": next_summary,
+                        "personality_speech": next_personality,
+                        "visual_anchor": next_visual,
+                        "extra": next_extra,
+                        "cover_asset_id": next_cover,
+                        "updated_at": now,
+                    }
+                )
+                new_key = (next_type, next_name.casefold())
+                if old_key != new_key and by_key.get(old_key) == target_id:
+                    by_key.pop(old_key, None)
+                by_key[new_key] = target_id
+                updated_count += 1
+                outcomes.append((idx, "updated", target_id))
+
+            asset_counts, fallback_covers = self._collect_asset_stats_sync(conn)
+            relation_counts = self._collect_relation_counts_sync(conn)
+
+            touched_ids = list(dict.fromkeys(eid for _, _, eid in outcomes))
+            explicit_cover_ids = list(
+                dict.fromkeys(
+                    str(by_id[eid]["cover_asset_id"])
+                    for eid in touched_ids
+                    if by_id[eid]["cover_asset_id"]
+                )
+            )
+            verified_covers: set[str] = set()
+            if explicit_cover_ids:
+                placeholders = ", ".join("?" for _ in explicit_cover_ids)
+                vrows = conn.execute(
+                    f"SELECT id FROM assets WHERE id IN ({placeholders})",
+                    explicit_cover_ids,
+                ).fetchall()
+                verified_covers = {str(r["id"]) for r in vrows}
+
+            result_items: list[EntityBatchUpsertItemResult] = []
+            for idx, action, eid in outcomes:
+                st = by_id[eid]
+                explicit_cover = st["cover_asset_id"]
+                effective_cover = (
+                    explicit_cover
+                    if explicit_cover and explicit_cover in verified_covers
+                    else fallback_covers.get(eid)
+                )
+                result_items.append(
+                    EntityBatchUpsertItemResult(
+                        index=idx,
+                        action=action,  # type: ignore[arg-type]
+                        entity=EntityListItemResponse(
+                            id=eid,
+                            type=st["type"],
+                            name=st["name"],
+                            folderPath=st["folder_path"],
+                            aliases=st["aliases"],
+                            faction=st["faction"],
+                            summary=st["summary"],
+                            personalitySpeech=st["personality_speech"],
+                            visualAnchor=st["visual_anchor"],
+                            extra=st["extra"],
+                            coverAssetId=explicit_cover,
+                            effectiveCoverAssetId=effective_cover,
+                            coverThumbUrl=_build_asset_thumb_url(safe_game_id, effective_cover),
+                            assetCount=asset_counts.get(eid, 0),
+                            relationCount=relation_counts.get(eid, 0),
+                            refUri=build_ref_uri("entity", eid),
+                            createdAt=st["created_at"],
+                            updatedAt=st["updated_at"],
+                        ),
+                    )
+                )
+
+            bound_asset_ids: list[str] = []
+            if vector_refresh_entity_ids:
+                uniq_ref = list(dict.fromkeys(vector_refresh_entity_ids))
+                placeholders = ", ".join("?" for _ in uniq_ref)
+                brows = conn.execute(
+                    f"""
+                    SELECT DISTINCT asset_id
+                    FROM asset_entities
+                    WHERE entity_id IN ({placeholders})
+                    """,
+                    uniq_ref,
+                ).fetchall()
+                bound_asset_ids = [str(r["asset_id"]) for r in brows]
+
+            return (
+                EntityBatchUpsertResponse(
+                    items=result_items,
+                    totalCount=len(result_items),
+                    createdCount=created_count,
+                    updatedCount=updated_count,
+                    unchangedCount=unchanged_count,
+                ),
+                bound_asset_ids,
+            )
+
+        response, bound_asset_ids = await ctx.run_write(_batch_upsert)
+        if bound_asset_ids and self._vector_service is not None:
+            await self._vector_service.sync_assets(safe_game_id, bound_asset_ids, strict=False)
+        if response.createdCount + response.updatedCount > 0:
+            await ctx.checkpoint_wal()
+        return response
 
     async def get_entity(
         self,
@@ -313,6 +688,9 @@ class EntityService:
             if "name" in fields_set and payload.name is not None:
                 assignments.append("name = ?")
                 params.append(payload.name)
+            if "folderPath" in fields_set and payload.folderPath is not None:
+                assignments.append("folder_path = ?")
+                params.append(payload.folderPath)
             if "aliases" in fields_set and payload.aliases is not None:
                 assignments.append("aliases_json = ?")
                 params.append(json.dumps(payload.aliases, ensure_ascii=False))
@@ -390,6 +768,392 @@ class EntityService:
         if bound_asset_ids and self._vector_service is not None:
             await self._vector_service.sync_assets(safe_game_id, bound_asset_ids, strict=False)
         return result
+
+    async def list_relations(
+        self,
+        game_id: str,
+        *,
+        entity_id: str | None = None,
+        source_entity_id: str | None = None,
+        target_entity_id: str | None = None,
+        relation_type: str | None = None,
+        stage: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> RelationListResponse:
+        """List directed entity relations inside a single game with filtering and pagination."""
+        safe_game_id, ctx = await self._resolve_game_context(game_id)
+        safe_entity_id = (
+            validate_entity_id(entity_id.strip()) if entity_id and entity_id.strip() else None
+        )
+        safe_source_id = (
+            validate_entity_id(source_entity_id.strip())
+            if source_entity_id and source_entity_id.strip()
+            else None
+        )
+        safe_target_id = (
+            validate_entity_id(target_entity_id.strip())
+            if target_entity_id and target_entity_id.strip()
+            else None
+        )
+        rel_type_lower = (
+            relation_type.strip().casefold() if relation_type and relation_type.strip() else None
+        )
+        stage_lower = stage.strip().casefold() if stage and stage.strip() else None
+        q_lower = q.strip().casefold() if q and q.strip() else None
+
+        def _query(conn: sqlite3.Connection) -> RelationListResponse:
+            total_all = int(
+                conn.execute("SELECT COUNT(*) FROM entity_relations").fetchone()[0]
+            )
+            type_rows = conn.execute(
+                """
+                SELECT DISTINCT relation_type
+                FROM entity_relations
+                WHERE TRIM(relation_type) != ''
+                """
+            ).fetchall()
+            relation_types = sorted(
+                {
+                    str(r["relation_type"]).strip()
+                    for r in type_rows
+                    if str(r["relation_type"]).strip()
+                },
+                key=str.casefold,
+            )
+
+            clauses: list[str] = []
+            params: list[Any] = []
+            if safe_entity_id is not None:
+                clauses.append("(r.source_entity_id = ? OR r.target_entity_id = ?)")
+                params.extend([safe_entity_id, safe_entity_id])
+            if safe_source_id is not None:
+                clauses.append("r.source_entity_id = ?")
+                params.append(safe_source_id)
+            if safe_target_id is not None:
+                clauses.append("r.target_entity_id = ?")
+                params.append(safe_target_id)
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""
+                SELECT
+                    r.id, r.source_entity_id, r.target_entity_id,
+                    r.relation_type, r.description, r.stage, r.created_at,
+                    se.name AS source_name, se.aliases_json AS source_aliases_json,
+                    te.name AS target_name, te.aliases_json AS target_aliases_json
+                FROM entity_relations r
+                INNER JOIN entities se ON se.id = r.source_entity_id
+                INNER JOIN entities te ON te.id = r.target_entity_id
+                {where_sql}
+                ORDER BY r.created_at DESC, r.id ASC
+                """,
+                params,
+            ).fetchall()
+
+            filtered_rows: list[sqlite3.Row] = []
+            for row in rows:
+                row_rel_type = str(row["relation_type"] or "")
+                row_stage = str(row["stage"] or "")
+                if rel_type_lower is not None and row_rel_type.strip().casefold() != rel_type_lower:
+                    continue
+                if stage_lower is not None and row_stage.strip().casefold() != stage_lower:
+                    continue
+                if q_lower is not None:
+                    haystacks = [
+                        row_rel_type,
+                        str(row["description"] or ""),
+                        row_stage,
+                        str(row["source_name"] or ""),
+                        str(row["target_name"] or ""),
+                        *_parse_json_list(row["source_aliases_json"]),
+                        *_parse_json_list(row["target_aliases_json"]),
+                    ]
+                    if not any(q_lower in text.casefold() for text in haystacks if text):
+                        continue
+                filtered_rows.append(row)
+
+            total = len(filtered_rows)
+            start = (page - 1) * page_size
+            page_rows = filtered_rows[start : start + page_size]
+
+            involved_ids: list[str] = []
+            for r in page_rows:
+                involved_ids.append(str(r["source_entity_id"]))
+                involved_ids.append(str(r["target_entity_id"]))
+            summaries = self._load_entity_summaries_sync(
+                conn,
+                game_id=safe_game_id,
+                entity_ids=involved_ids,
+            )
+
+            items: list[EntityRelationResponse] = []
+            for r in page_rows:
+                src_id = str(r["source_entity_id"])
+                dst_id = str(r["target_entity_id"])
+                src_sum = summaries.get(src_id)
+                dst_sum = summaries.get(dst_id)
+                if src_sum is None or dst_sum is None:
+                    continue
+                items.append(
+                    EntityRelationResponse(
+                        id=str(r["id"]),
+                        sourceEntityId=src_id,
+                        targetEntityId=dst_id,
+                        relationType=str(r["relation_type"]),
+                        description=str(r["description"]),
+                        stage=str(r["stage"]),
+                        createdAt=str(r["created_at"]),
+                        sourceEntity=src_sum,
+                        targetEntity=dst_sum,
+                    )
+                )
+
+            return RelationListResponse(
+                items=items,
+                total=total,
+                totalAll=total_all,
+                page=page,
+                pageSize=page_size,
+                relationTypes=relation_types,
+            )
+
+        return await ctx.run_read(_query)
+
+    async def batch_upsert_relations(
+        self,
+        game_id: str,
+        payload: RelationBatchUpsertRequest,
+    ) -> RelationBatchUpsertResponse:
+        """Atomically upsert up to 500 directed relations inside a single game."""
+        safe_game_id, ctx = await self._resolve_game_context(game_id)
+        now = utc_now_iso()
+
+        def _batch_upsert(conn: sqlite3.Connection) -> RelationBatchUpsertResponse:
+            entity_rows = conn.execute("SELECT id, type, name FROM entities").fetchall()
+            entities_by_id = {str(r["id"]): (str(r["type"]), str(r["name"])) for r in entity_rows}
+            entities_by_type_name: dict[tuple[str, str], str] = {}
+            entities_by_name: dict[str, list[str]] = {}
+            for r in entity_rows:
+                eid = str(r["id"])
+                etype = str(r["type"])
+                ename_key = str(r["name"]).strip().casefold()
+                entities_by_type_name.setdefault((etype, ename_key), eid)
+                entities_by_name.setdefault(ename_key, []).append(eid)
+
+            def _resolve_endpoint(
+                *,
+                entity_id: str | None,
+                name: str | None,
+                entity_type: EntityType | None,
+                role_label: str,
+            ) -> str:
+                if entity_id is not None:
+                    if entity_id not in entities_by_id:
+                        raise NotFoundError(
+                            f"{role_label}实体在当前游戏中不存在：{entity_id}",
+                            code="ENTITY_NOT_FOUND",
+                            details={"entityId": entity_id},
+                        )
+                    return entity_id
+                assert name is not None
+                key = name.strip().casefold()
+                if entity_type is not None:
+                    matched = entities_by_type_name.get((entity_type, key))
+                    if matched is None:
+                        raise NotFoundError(
+                            f"未找到{role_label}实体（type={entity_type}, name={name}）",
+                            code="ENTITY_NOT_FOUND",
+                            details={"type": entity_type, "name": name},
+                        )
+                    return matched
+                matches = entities_by_name.get(key, [])
+                if not matches:
+                    raise NotFoundError(
+                        f"未找到{role_label}实体：{name}",
+                        code="ENTITY_NOT_FOUND",
+                        details={"name": name},
+                    )
+                if len(matches) > 1:
+                    raise ConflictError(
+                        (
+                            f"{role_label}实体名称「{name}」存在多条同名记录，"
+                            "请指定实体类型或 entityId"
+                        ),
+                        code="AMBIGUOUS_ENTITY_NAME",
+                        details={"name": name, "matchedEntityIds": matches},
+                    )
+                return matches[0]
+
+            existing_rel_rows = conn.execute(
+                """
+                SELECT id, source_entity_id, target_entity_id,
+                       relation_type, description, stage, created_at
+                FROM entity_relations
+                """
+            ).fetchall()
+            rel_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+            for r in existing_rel_rows:
+                k = (
+                    str(r["source_entity_id"]),
+                    str(r["target_entity_id"]),
+                    str(r["relation_type"]).strip().casefold(),
+                    str(r["stage"]).strip().casefold(),
+                )
+                rel_by_key[k] = {
+                    "id": str(r["id"]),
+                    "source_entity_id": str(r["source_entity_id"]),
+                    "target_entity_id": str(r["target_entity_id"]),
+                    "relation_type": str(r["relation_type"]),
+                    "description": str(r["description"]),
+                    "stage": str(r["stage"]),
+                    "created_at": str(r["created_at"]),
+                }
+
+            raw_outcomes: list[tuple[int, str, dict[str, Any] | None, str | None, str | None]] = []
+            created_count = 0
+            updated_count = 0
+            unchanged_count = 0
+            failed_count = 0
+
+            for idx, item in enumerate(payload.items):
+                try:
+                    src_id = _resolve_endpoint(
+                        entity_id=item.sourceEntityId,
+                        name=item.sourceName,
+                        entity_type=item.sourceType,
+                        role_label="源",
+                    )
+                    dst_id = _resolve_endpoint(
+                        entity_id=item.targetEntityId,
+                        name=item.targetName,
+                        entity_type=item.targetType,
+                        role_label="目标",
+                    )
+                    if src_id == dst_id:
+                        raise BadRequestError(
+                            "实体不能与自身建立关系",
+                            code="SELF_RELATION_NOT_ALLOWED",
+                            details={"entityId": src_id},
+                        )
+                except (BadRequestError, NotFoundError, ConflictError) as exc:
+                    if not payload.skipInvalid:
+                        raise
+                    failed_count += 1
+                    raw_outcomes.append((idx, "failed", None, exc.message, exc.code))
+                    continue
+
+                rel_key = (
+                    src_id,
+                    dst_id,
+                    item.relationType.strip().casefold(),
+                    item.stage.strip().casefold(),
+                )
+                existing_rel = rel_by_key.get(rel_key)
+                if existing_rel is None:
+                    rel_id = str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT INTO entity_relations (
+                            id, source_entity_id, target_entity_id,
+                            relation_type, description, stage, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rel_id,
+                            src_id,
+                            dst_id,
+                            item.relationType,
+                            item.description,
+                            item.stage,
+                            now,
+                        ),
+                    )
+                    rec = {
+                        "id": rel_id,
+                        "source_entity_id": src_id,
+                        "target_entity_id": dst_id,
+                        "relation_type": item.relationType,
+                        "description": item.description,
+                        "stage": item.stage,
+                        "created_at": now,
+                    }
+                    rel_by_key[rel_key] = rec
+                    created_count += 1
+                    raw_outcomes.append((idx, "created", dict(rec), None, None))
+                else:
+                    should_update_desc = (
+                        "description" in item.model_fields_set
+                        and item.description != existing_rel["description"]
+                    )
+                    if should_update_desc:
+                        conn.execute(
+                            "UPDATE entity_relations SET description = ? WHERE id = ?",
+                            (item.description, existing_rel["id"]),
+                        )
+                        existing_rel["description"] = item.description
+                        updated_count += 1
+                        raw_outcomes.append((idx, "updated", dict(existing_rel), None, None))
+                    else:
+                        unchanged_count += 1
+                        raw_outcomes.append((idx, "unchanged", dict(existing_rel), None, None))
+
+            involved_ids: list[str] = []
+            for _, _, rec, _, _ in raw_outcomes:
+                if rec is not None:
+                    involved_ids.append(rec["source_entity_id"])
+                    involved_ids.append(rec["target_entity_id"])
+            summaries = self._load_entity_summaries_sync(
+                conn,
+                game_id=safe_game_id,
+                entity_ids=involved_ids,
+            )
+
+            items_out: list[RelationBatchUpsertItemResult] = []
+            for idx, action, rec, err_msg, err_code in raw_outcomes:
+                if rec is None:
+                    items_out.append(
+                        RelationBatchUpsertItemResult(
+                            index=idx,
+                            action="failed",
+                            relation=None,
+                            error=err_msg,
+                            errorCode=err_code,
+                        )
+                    )
+                else:
+                    items_out.append(
+                        RelationBatchUpsertItemResult(
+                            index=idx,
+                            action=action,  # type: ignore[arg-type]
+                            relation=EntityRelationResponse(
+                                id=rec["id"],
+                                sourceEntityId=rec["source_entity_id"],
+                                targetEntityId=rec["target_entity_id"],
+                                relationType=rec["relation_type"],
+                                description=rec["description"],
+                                stage=rec["stage"],
+                                createdAt=rec["created_at"],
+                                sourceEntity=summaries[rec["source_entity_id"]],
+                                targetEntity=summaries[rec["target_entity_id"]],
+                            ),
+                        )
+                    )
+
+            return RelationBatchUpsertResponse(
+                items=items_out,
+                totalCount=len(items_out),
+                createdCount=created_count,
+                updatedCount=updated_count,
+                unchangedCount=unchanged_count,
+                failedCount=failed_count,
+            )
+
+        response = await ctx.run_write(_batch_upsert)
+        if response.createdCount + response.updatedCount > 0:
+            await ctx.checkpoint_wal()
+        return response
 
     async def create_relation(
         self,
@@ -578,8 +1342,12 @@ class EntityService:
         entity_type: EntityType | None,
         query_lower: str | None,
         faction: str | None,
+        folder_path: str | None,
+        recursive: bool,
+        page: int,
+        page_size: int,
     ) -> EntityListResponse:
-        # Compute game-wide type counts, distinct factions, and faction suggestions.
+        # Compute game-wide type counts, distinct factions, faction suggestions, and folder tree.
         type_counts: dict[EntityType, int] = {t: 0 for t in ENTITY_TYPES}
         for row in conn.execute(
             "SELECT type, COUNT(*) AS cnt FROM entities GROUP BY type"
@@ -587,6 +1355,15 @@ class EntityService:
             t = str(row["type"])
             if t in type_counts:
                 type_counts[t] = int(row["cnt"])  # type: ignore[index]
+        total_all = sum(type_counts.values())
+
+        folder_rows = conn.execute(
+            "SELECT folder_path, COUNT(*) AS cnt FROM entities GROUP BY folder_path"
+        ).fetchall()
+        folder_counts = collect_folder_counts(
+            (str(r["folder_path"] or ""), int(r["cnt"])) for r in folder_rows
+        )
+        folders = build_folder_tree(folder_counts)
 
         factions_set: set[str] = set()
         for row in conn.execute(
@@ -615,12 +1392,20 @@ class EntityService:
         if faction is not None:
             where_clauses.append("TRIM(e.faction) = ?")
             params.append(faction)
+        if folder_path is not None:
+            folder_sql, folder_params = build_folder_filter_sql(
+                "e.folder_path",
+                folder_path,
+                recursive=recursive,
+            )
+            where_clauses.append(folder_sql)
+            params.extend(folder_params)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         rows = conn.execute(
             f"""
             SELECT
-                e.id, e.type, e.name, e.aliases_json, e.faction, e.summary,
+                e.id, e.type, e.name, e.folder_path, e.aliases_json, e.faction, e.summary,
                 e.personality_speech, e.visual_anchor, e.extra_json,
                 e.cover_asset_id, e.created_at, e.updated_at,
                 ca.id AS verified_cover_id
@@ -632,27 +1417,29 @@ class EntityService:
             params,
         ).fetchall()
 
-        items: list[EntityListItemResponse] = []
+        matched_rows: list[tuple[sqlite3.Row, list[str]]] = []
         for row in rows:
             aliases = _parse_json_list(row["aliases_json"])
-            name = str(row["name"])
-            row_faction = str(row["faction"])
-            summary = str(row["summary"])
-            personality_speech = str(row["personality_speech"])
-            visual_anchor = str(row["visual_anchor"])
-
             if query_lower is not None:
                 haystacks = [
-                    name,
-                    row_faction,
-                    summary,
-                    personality_speech,
-                    visual_anchor,
+                    str(row["name"]),
+                    str(row["folder_path"] or ""),
+                    str(row["faction"]),
+                    str(row["summary"]),
+                    str(row["personality_speech"]),
+                    str(row["visual_anchor"]),
                     *aliases,
                 ]
                 if not any(query_lower in text.casefold() for text in haystacks if text):
                     continue
+            matched_rows.append((row, aliases))
 
+        total = len(matched_rows)
+        start = (page - 1) * page_size
+        page_rows = matched_rows[start : start + page_size]
+
+        items: list[EntityListItemResponse] = []
+        for row, aliases in page_rows:
             entity_id = str(row["id"])
             explicit_cover = row["cover_asset_id"]
             verified_cover = row["verified_cover_id"]
@@ -662,18 +1449,20 @@ class EntityService:
                 EntityListItemResponse(
                     id=entity_id,
                     type=row["type"],
-                    name=name,
+                    name=str(row["name"]),
+                    folderPath=str(row["folder_path"] or ""),
                     aliases=aliases,
-                    faction=row_faction,
-                    summary=summary,
-                    personalitySpeech=personality_speech,
-                    visualAnchor=visual_anchor,
+                    faction=str(row["faction"]),
+                    summary=str(row["summary"]),
+                    personalitySpeech=str(row["personality_speech"]),
+                    visualAnchor=str(row["visual_anchor"]),
                     extra=_parse_json_dict(row["extra_json"]),
                     coverAssetId=explicit_cover,
                     effectiveCoverAssetId=effective_cover,
                     coverThumbUrl=_build_asset_thumb_url(game_id, effective_cover),
                     assetCount=asset_counts.get(entity_id, 0),
                     relationCount=relation_counts.get(entity_id, 0),
+                    refUri=build_ref_uri("entity", entity_id),
                     createdAt=str(row["created_at"]),
                     updatedAt=str(row["updated_at"]),
                 )
@@ -681,10 +1470,15 @@ class EntityService:
 
         return EntityListResponse(
             items=items,
-            total=len(items),
+            total=total,
+            totalAll=total_all,
+            page=page,
+            pageSize=page_size,
             typeCounts=type_counts,
             factions=sorted(factions_set),
             factionSuggestions=sorted(suggestions_set),
+            folderCounts=folder_counts,
+            folders=folders,
         )
 
     def _load_entity_summaries_sync(
@@ -755,7 +1549,7 @@ class EntityService:
         row = conn.execute(
             """
             SELECT
-                e.id, e.type, e.name, e.aliases_json, e.faction, e.summary,
+                e.id, e.type, e.name, e.folder_path, e.aliases_json, e.faction, e.summary,
                 e.personality_speech, e.visual_anchor, e.extra_json,
                 e.cover_asset_id, e.created_at, e.updated_at,
                 ca.id AS verified_cover_id
@@ -778,7 +1572,7 @@ class EntityService:
                 ae.asset_id, ae.asset_role, ae.note, ae.sort_order,
                 ae.created_at AS bind_created_at,
                 a.original_name, a.mime_type, a.width, a.height,
-                a.tags_json, a.vlm_caption, a.vlm_status
+                a.tags_json, a.vlm_caption, a.vlm_caption_source, a.vlm_status
             FROM asset_entities ae
             INNER JOIN assets a ON a.id = ae.asset_id
             WHERE ae.entity_id = ?
@@ -810,6 +1604,7 @@ class EntityService:
                     sortOrder=int(arow["sort_order"]),
                     tags=_parse_json_list(arow["tags_json"]),
                     vlmCaption=str(arow["vlm_caption"]),
+                    vlmCaptionSource=arow["vlm_caption_source"],
                     vlmStatus=arow["vlm_status"],
                     thumbUrl=_build_asset_thumb_url(game_id, aid) or "",
                     fileUrl=_build_asset_file_url(game_id, aid),
@@ -870,6 +1665,7 @@ class EntityService:
             id=entity_id,
             type=row["type"],
             name=str(row["name"]),
+            folderPath=str(row["folder_path"] or ""),
             aliases=_parse_json_list(row["aliases_json"]),
             faction=str(row["faction"]),
             summary=str(row["summary"]),
@@ -881,6 +1677,7 @@ class EntityService:
             coverThumbUrl=_build_asset_thumb_url(game_id, effective_cover),
             assetCount=len(distinct_asset_ids),
             relationCount=len(relations),
+            refUri=build_ref_uri("entity", entity_id),
             createdAt=str(row["created_at"]),
             updatedAt=str(row["updated_at"]),
             relations=relations,

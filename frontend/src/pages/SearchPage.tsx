@@ -108,6 +108,7 @@ function loreHitToChunkItem(hit: LoreSearchHit): ChunkItem {
     charCount: hit.charCount,
     tokenEstimate: hit.tokenEstimate,
     linkedEntityIds: hit.linkedEntityIds,
+    referencedAssetIds: hit.referencedAssetIds,
     isManualEdited: hit.isManualEdited,
     embeddingStatus: hit.embeddingStatus,
     updatedAt: hit.updatedAt,
@@ -207,7 +208,7 @@ export function SearchPage() {
     let active = true
 
     Promise.all([
-      listEntities(gameId, undefined, controller.signal),
+      listEntities(gameId, { pageSize: 500 }, controller.signal),
       listAssets(gameId, { page: 1, pageSize: 1 }, controller.signal),
     ])
       .then(([entityRes, assetRes]) => {
@@ -1088,6 +1089,7 @@ export function SearchPage() {
         >
           {activeResultMode === 'all' || activeResultMode === 'lore' ? (
             <LoreHitsColumn
+              gameId={gameId}
               hits={response?.lore ?? []}
               meta={response?.meta ?? null}
               loading={loading}
@@ -1098,6 +1100,7 @@ export function SearchPage() {
               onEditChunk={handleEditChunk}
               onLocateChunk={handleLocateChunk}
               onOpenEntity={handleOpenEntity}
+              onOpenAsset={(aid) => setActiveAssetId(aid)}
             />
           ) : null}
 

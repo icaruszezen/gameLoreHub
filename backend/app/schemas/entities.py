@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.folders import FolderTreeNodeResponse, normalize_folder_path
+
 EntityType = Literal["character", "scene", "prop", "faction", "concept"]
 RelationDirection = Literal["outgoing", "incoming"]
 AssetRole = Literal[
@@ -21,6 +23,17 @@ AssetRole = Literal[
     "other",
 ]
 VlmStatus = Literal["none", "queued", "running", "done", "error"]
+VlmCaptionSource = Literal["none", "vlm", "manual", "imported"]
+
+VLM_CAPTION_SOURCES: tuple[VlmCaptionSource, ...] = (
+    "none",
+    "vlm",
+    "manual",
+    "imported",
+)
+MAX_BATCH_UPSERT_ENTITIES = 500
+MAX_BATCH_UPSERT_RELATIONS = 500
+UpsertAction = Literal["created", "updated", "unchanged", "failed"]
 
 ENTITY_TYPES: tuple[EntityType, ...] = (
     "character",
@@ -99,6 +112,7 @@ class EntityCreateRequest(BaseModel):
 
     type: EntityType
     name: str = Field(..., min_length=1, max_length=120)
+    folderPath: str = Field(default="", max_length=300)
     aliases: list[str] = Field(default_factory=list)
     faction: str = Field(default="", max_length=120)
     summary: str = Field(default="", max_length=4000)
@@ -114,6 +128,11 @@ class EntityCreateRequest(BaseModel):
         if not cleaned:
             raise ValueError("实体名称不能为空")
         return cleaned
+
+    @field_validator("folderPath")
+    @classmethod
+    def _validate_folder_path(cls, value: str) -> str:
+        return normalize_folder_path(value)
 
     @field_validator("aliases")
     @classmethod
@@ -143,6 +162,7 @@ class EntityUpdateRequest(BaseModel):
 
     type: EntityType | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    folderPath: str | None = Field(default=None, max_length=300)
     aliases: list[str] | None = None
     faction: str | None = Field(default=None, max_length=120)
     summary: str | None = Field(default=None, max_length=4000)
@@ -160,6 +180,13 @@ class EntityUpdateRequest(BaseModel):
         if not cleaned:
             raise ValueError("实体名称不能为空")
         return cleaned
+
+    @field_validator("folderPath")
+    @classmethod
+    def _validate_folder_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_folder_path(value)
 
     @field_validator("aliases")
     @classmethod
@@ -190,6 +217,7 @@ class EntityUpdateRequest(BaseModel):
         non_nullable = (
             "type",
             "name",
+            "folderPath",
             "aliases",
             "faction",
             "summary",
@@ -281,6 +309,7 @@ class EntityBoundAssetItem(BaseModel):
     sortOrder: int
     tags: list[str]
     vlmCaption: str
+    vlmCaptionSource: VlmCaptionSource = "none"
     vlmStatus: VlmStatus
     thumbUrl: str
     fileUrl: str
@@ -293,6 +322,7 @@ class EntityListItemResponse(BaseModel):
     id: str
     type: EntityType
     name: str
+    folderPath: str = ""
     aliases: list[str]
     faction: str
     summary: str
@@ -304,6 +334,7 @@ class EntityListItemResponse(BaseModel):
     coverThumbUrl: str | None = None
     assetCount: int = 0
     relationCount: int = 0
+    refUri: str = ""
     createdAt: str
     updatedAt: str
 
@@ -313,9 +344,14 @@ class EntityListResponse(BaseModel):
 
     items: list[EntityListItemResponse]
     total: int
+    totalAll: int = 0
+    page: int = 1
+    pageSize: int = 50
     typeCounts: dict[EntityType, int]
     factions: list[str]
     factionSuggestions: list[str]
+    folderCounts: dict[str, int] = Field(default_factory=dict)
+    folders: list[FolderTreeNodeResponse] = Field(default_factory=list)
 
 
 class EntityDetailResponse(EntityListItemResponse):
@@ -323,3 +359,191 @@ class EntityDetailResponse(EntityListItemResponse):
 
     relations: list[EntityRelationDetailItem]
     assets: list[EntityBoundAssetItem]
+
+
+class EntityBatchUpsertItem(BaseModel):
+    """Single item for POST /api/v1/games/{gameId}/entities/batch-upsert."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    type: EntityType
+    name: str = Field(..., min_length=1, max_length=120)
+    folderPath: str = Field(default="", max_length=300)
+    aliases: list[str] = Field(default_factory=list)
+    faction: str = Field(default="", max_length=120)
+    summary: str = Field(default="", max_length=4000)
+    personalitySpeech: str = Field(default="", max_length=4000)
+    visualAnchor: str = Field(default="", max_length=4000)
+    extra: dict[str, Any] = Field(default_factory=dict)
+    coverAssetId: str | None = Field(default=None, max_length=64)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_uuid(value, "id")
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("实体名称不能为空")
+        return cleaned
+
+    @field_validator("folderPath")
+    @classmethod
+    def _validate_folder_path(cls, value: str) -> str:
+        return normalize_folder_path(value)
+
+    @field_validator("aliases")
+    @classmethod
+    def _validate_aliases(cls, value: list[str]) -> list[str]:
+        return _normalize_aliases(value)
+
+    @field_validator("faction", "summary", "personalitySpeech", "visualAnchor")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("extra")
+    @classmethod
+    def _validate_extra(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _normalize_extra(value)
+
+    @field_validator("coverAssetId")
+    @classmethod
+    def _validate_cover_asset_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_uuid(value, "coverAssetId")
+
+
+class EntityBatchUpsertRequest(BaseModel):
+    """Request body for POST /api/v1/games/{gameId}/entities/batch-upsert."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[EntityBatchUpsertItem] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_BATCH_UPSERT_ENTITIES,
+    )
+    mergeAliases: bool = False
+    mergeExtra: bool = False
+
+
+class EntityBatchUpsertItemResult(BaseModel):
+    """Per-item outcome for POST /api/v1/games/{gameId}/entities/batch-upsert."""
+
+    index: int
+    action: Literal["created", "updated", "unchanged"]
+    entity: EntityListItemResponse
+
+
+class EntityBatchUpsertResponse(BaseModel):
+    """Response for POST /api/v1/games/{gameId}/entities/batch-upsert."""
+
+    items: list[EntityBatchUpsertItemResult]
+    totalCount: int
+    createdCount: int
+    updatedCount: int
+    unchangedCount: int
+
+
+class RelationListResponse(BaseModel):
+    """Paginated response wrapper for GET /api/v1/games/{gameId}/relations."""
+
+    items: list[EntityRelationResponse]
+    total: int
+    totalAll: int
+    page: int
+    pageSize: int
+    relationTypes: list[str] = Field(default_factory=list)
+
+
+class RelationBatchUpsertItem(BaseModel):
+    """Single item for POST /api/v1/games/{gameId}/relations/batch-upsert."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sourceEntityId: str | None = Field(default=None, max_length=64)
+    targetEntityId: str | None = Field(default=None, max_length=64)
+    sourceName: str | None = Field(default=None, max_length=120)
+    sourceType: EntityType | None = None
+    targetName: str | None = Field(default=None, max_length=120)
+    targetType: EntityType | None = None
+    relationType: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=1000)
+    stage: str = Field(default="", max_length=120)
+
+    @field_validator("sourceEntityId")
+    @classmethod
+    def _validate_source_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_uuid(value, "sourceEntityId")
+
+    @field_validator("targetEntityId")
+    @classmethod
+    def _validate_target_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_uuid(value, "targetEntityId")
+
+    @field_validator("sourceName", "targetName")
+    @classmethod
+    def _strip_optional_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("relationType")
+    @classmethod
+    def _validate_relation_type(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("关系类型不能为空")
+        return cleaned
+
+    @field_validator("description", "stage")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _require_endpoints(self) -> RelationBatchUpsertItem:
+        if not self.sourceEntityId and not self.sourceName:
+            raise ValueError("必须提供 sourceEntityId 或 sourceName")
+        if not self.targetEntityId and not self.targetName:
+            raise ValueError("必须提供 targetEntityId 或 targetName")
+        return self
+
+
+class RelationBatchUpsertRequest(BaseModel):
+    """Request body for POST /api/v1/games/{gameId}/relations/batch-upsert."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[RelationBatchUpsertItem] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_BATCH_UPSERT_RELATIONS,
+    )
+    skipInvalid: bool = False
+
+
+class RelationBatchUpsertItemResult(BaseModel):
+    """Per-item outcome for POST /api/v1/games/{gameId}/relations/batch-upsert."""
+
+    index: int
+    action: UpsertAction
+    relation: EntityRelationResponse | None = None
+    error: str | None = None
+    errorCode: str | None = None
+
+
+class RelationBatchUpsertResponse(BaseModel):
+    """Response for POST /api/v1/games/{gameId}/relations/batch-upsert."""
+
+    items: list[RelationBatchUpsertItemResult]
+    totalCount: int
+    createdCount: int
+    updatedCount: int
+    unchangedCount: int
+    failedCount: int

@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import sqlite_vec
 
@@ -16,6 +16,32 @@ logger = logging.getLogger("gamelorehub.db")
 T = TypeVar("T")
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
+WalCheckpointMode = Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"]
+
+
+def checkpoint_wal_sync(
+    conn: sqlite3.Connection,
+    *,
+    mode: WalCheckpointMode = "PASSIVE",
+) -> tuple[int, int, int]:
+    """Run PRAGMA wal_checkpoint(<mode>) and return (busy, log_frames, checkpointed_frames)."""
+    if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+        mode = "PASSIVE"
+    row = conn.execute(f"PRAGMA wal_checkpoint({mode});").fetchone()
+    if row is None:
+        return 0, 0, 0
+    busy = int(row[0])
+    log_frames = int(row[1])
+    checkpointed = int(row[2])
+    if log_frames > 0:
+        logger.debug(
+            "SQLite WAL checkpoint(%s): busy=%d log=%d checkpointed=%d",
+            mode,
+            busy,
+            log_frames,
+            checkpointed,
+        )
+    return busy, log_frames, checkpointed
 
 
 def utc_now_iso() -> str:

@@ -112,6 +112,7 @@ class LoreSearchHitResponse(BaseModel):
     charCount: int
     tokenEstimate: int
     linkedEntityIds: list[str] = Field(default_factory=list)
+    referencedAssetIds: list[str] = Field(default_factory=list)
     isManualEdited: bool = False
     embeddingStatus: ChunkEmbeddingStatus = "pending"
     updatedAt: str = ""

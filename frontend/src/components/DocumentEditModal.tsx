@@ -21,6 +21,7 @@ interface DocumentEditModalProps {
 interface EditFormValues {
   title: string
   category: DocumentCategory
+  folderPath?: string
 }
 
 export function DocumentEditModal({
@@ -67,6 +68,7 @@ function DocumentEditModalInner({
       const updated = await updateDocument(gameId, document.id, {
         title: values.title.trim(),
         category: values.category,
+        folderPath: values.folderPath?.trim() ?? '',
       })
       await onSaved(updated)
       onClose()
@@ -100,6 +102,7 @@ function DocumentEditModalInner({
         initialValues={{
           title: document?.title ?? '',
           category: document?.category ?? 'worldview',
+          folderPath: document?.folderPath ?? '',
         }}
       >
         <Form.Item
@@ -125,6 +128,15 @@ function DocumentEditModalInner({
               label: DOCUMENT_CATEGORY_LABELS[cat],
             }))}
           />
+        </Form.Item>
+
+        <Form.Item
+          label="目录层级路径（可选）"
+          name="folderPath"
+          extra="支持使用 / 分隔多级目录，例如：剧情/主线/第一章；留空表示根目录。"
+          rules={[{ max: 300, message: '目录路径不能超过 300 个字符' }]}
+        >
+          <Input placeholder="例如：剧情/主线/第一章" maxLength={300} />
         </Form.Item>
       </Form>
     </Modal>

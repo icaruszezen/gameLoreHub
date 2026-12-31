@@ -14,6 +14,7 @@ import {
   Splitter,
   Tag,
   Tooltip,
+  TreeSelect,
   Typography,
   Upload,
 } from 'antd'
@@ -27,6 +28,7 @@ import {
   FilePlus2,
   FileText,
   FileUp,
+  Folder,
   Layers,
   LoaderCircle,
   Pencil,
@@ -62,6 +64,7 @@ import {
   type DocumentReparseResponse,
   type DocumentStatus,
   type DocumentUploadResponse,
+  type FolderTreeNode,
 } from '../api/documents'
 import { listEntities, type EntityListItem } from '../api/entities'
 import {
@@ -76,6 +79,7 @@ import { DocumentEditModal } from '../components/DocumentEditModal'
 import { DocumentJobsBanner } from '../components/DocumentJobsBanner'
 import { DocumentReparseModal } from '../components/DocumentReparseModal'
 import { DocumentUploadModal } from '../components/DocumentUploadModal'
+import { LoreContentRenderer } from '../components/LoreContentRenderer'
 import { LoreSearchDrawer } from '../components/LoreSearchDrawer'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
@@ -121,6 +125,24 @@ function formatShortTime(iso: string): string {
   })
 }
 
+interface FolderTreeSelectNode {
+  title: string
+  value: string
+  key: string
+  children?: FolderTreeSelectNode[]
+}
+
+function toFolderTreeSelectData(nodes: FolderTreeNode[]): FolderTreeSelectNode[] {
+  return nodes.map((node) => ({
+    title: `${node.name} (${node.count})`,
+    value: node.path,
+    key: node.path,
+    children: node.children.length > 0 ? toFolderTreeSelectData(node.children) : undefined,
+  }))
+}
+
+const DOC_LIST_PAGE_SIZE = 30
+
 export function KnowledgePage() {
   const { gameId } = useParams<{ gameId: string }>()
   const navigate = useNavigate()
@@ -150,6 +172,8 @@ export function KnowledgePage() {
   // Left-pane filters and upload state.
   const [trackedGameId, setTrackedGameId] = useState<string | undefined>(gameId)
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all')
+  const [docFolderFilter, setDocFolderFilter] = useState<string | null>(null)
+  const [docPage, setDocPage] = useState(1)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [docSearchInput, setDocSearchInput] = useState('')
   const [debouncedDocQuery, setDebouncedDocQuery] = useState('')
@@ -169,6 +193,7 @@ export function KnowledgePage() {
   const [editingChunk, setEditingChunk] = useState<ChunkItem | null>(null)
   const [insertAfterChunk, setInsertAfterChunk] = useState<ChunkItem | null>(null)
   const [loreSearchOpen, setLoreSearchOpen] = useState(false)
+  const [loreSearchSeedQuery, setLoreSearchSeedQuery] = useState<string | undefined>(undefined)
 
   // Highlighted chunk target when jumping from LoreSearchDrawer, Search Playground, or creating a chunk.
   const [highlightedChunkId, setHighlightedChunkId] = useState<string | null>(null)
@@ -219,6 +244,8 @@ export function KnowledgePage() {
   if (trackedGameId !== gameId) {
     setTrackedGameId(gameId)
     setCategoryFilter('all')
+    setDocFolderFilter(null)
+    setDocPage(1)
     setOnlyErrors(false)
     setDocSearchInput('')
     setDebouncedDocQuery('')
@@ -231,6 +258,7 @@ export function KnowledgePage() {
     setEditingChunk(null)
     setInsertAfterChunk(null)
     setLoreSearchOpen(false)
+    setLoreSearchSeedQuery(undefined)
     setHighlightedChunkId(null)
     setPendingJump(null)
     setEntities([])
@@ -268,7 +296,7 @@ export function KnowledgePage() {
     if (!gameId || !game) return
     const controller = new AbortController()
     let active = true
-    listEntities(gameId, undefined, controller.signal)
+    listEntities(gameId, { pageSize: 500 }, controller.signal)
       .then((res) => {
         if (active) setEntities(res.items)
       })
@@ -293,6 +321,7 @@ export function KnowledgePage() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedDocQuery(docSearchInput.trim())
+      setDocPage(1)
     }, 220)
     return () => window.clearTimeout(timer)
   }, [docSearchInput])
@@ -376,7 +405,7 @@ export function KnowledgePage() {
   // Fetch document list.
   const docsRequestKey =
     gameId && game
-      ? `${gameId}:${categoryFilter}:${onlyErrors}:${debouncedDocQuery}:${docsReloadNonce}:${reindexCompletedNonce}`
+      ? `${gameId}:${categoryFilter}:${docFolderFilter ?? ''}:${onlyErrors}:${debouncedDocQuery}:${docPage}:${docsReloadNonce}:${reindexCompletedNonce}`
       : null
   const docsLoading = Boolean(docsRequestKey && docsLoadedKey !== docsRequestKey)
 
@@ -390,12 +419,20 @@ export function KnowledgePage() {
       {
         category: categoryFilter === 'all' ? null : categoryFilter,
         status: onlyErrors ? 'error' : null,
+        folderPath: docFolderFilter,
+        recursive: true,
         q: debouncedDocQuery || null,
+        page: docPage,
+        pageSize: DOC_LIST_PAGE_SIZE,
       },
       controller.signal,
     )
       .then((res) => {
         if (!active) return
+        if (res.items.length === 0 && res.total > 0 && docPage > 1) {
+          setDocPage(Math.max(1, Math.ceil(res.total / DOC_LIST_PAGE_SIZE)))
+          return
+        }
         setDocListData(res)
         setDocsError(null)
         setDocsLoadedKey(docsRequestKey)
@@ -410,7 +447,16 @@ export function KnowledgePage() {
       active = false
       controller.abort()
     }
-  }, [gameId, game, docsRequestKey, categoryFilter, onlyErrors, debouncedDocQuery])
+  }, [
+    gameId,
+    game,
+    docsRequestKey,
+    categoryFilter,
+    docFolderFilter,
+    docPage,
+    onlyErrors,
+    debouncedDocQuery,
+  ])
 
   // Resolve effective selected document ID (URL param or auto-select first document).
   const documents = useMemo(() => docListData?.items ?? [], [docListData])
@@ -774,19 +820,16 @@ export function KnowledgePage() {
           category: quickUploadCategory,
         })
         await handleUploaded(res)
-        if (res.queuedCount > 0 && res.failedCount === 0) {
+        if (res.queuedCount > 0 && res.failedCount === 0 && res.duplicateCount === 0) {
           message.success(
             `已提交 ${res.queuedCount} 份文档至「${DOCUMENT_CATEGORY_LABELS[quickUploadCategory]}」后台解析`,
           )
-        } else if (res.queuedCount > 0 && res.failedCount > 0) {
-          const failedSummary = res.items
-            .filter((item) => item.status === 'failed')
-            .map((item) => `${item.filename}（${item.message}）`)
-            .join('；')
-          message.warning(
-            `已提交 ${res.queuedCount} 份文档，${res.failedCount} 份被跳过：${failedSummary}`,
-            6,
-          )
+        } else if (res.queuedCount > 0 || res.duplicateCount > 0) {
+          const parts: string[] = []
+          if (res.queuedCount > 0) parts.push(`提交解析 ${res.queuedCount} 份`)
+          if (res.duplicateCount > 0) parts.push(`SHA-256 去重复用 ${res.duplicateCount} 份`)
+          if (res.failedCount > 0) parts.push(`跳过失败 ${res.failedCount} 份`)
+          message.info(parts.join('，'), 5)
         } else {
           const firstErr = res.items[0]?.message ?? '所选文件不支持或为空'
           message.error(`上传未通过校验：${firstErr}`, 5)
@@ -858,6 +901,7 @@ export function KnowledgePage() {
 
   const handleCategoryClick = (nextCat: CategoryFilter) => {
     setCategoryFilter(nextCat)
+    setDocPage(1)
     if (nextCat !== 'all') {
       setQuickUploadCategory(nextCat)
     }
@@ -1011,7 +1055,24 @@ export function KnowledgePage() {
           </Space>
         </div>
 
-        <div className="glh-chunk-card-body">{chunk.content}</div>
+        <div className="glh-chunk-card-body">
+          <LoreContentRenderer
+            gameId={gameId}
+            content={chunk.content}
+            entityNameMap={new Map(entities.map((e) => [e.id, e.name]))}
+            onOpenEntity={(eid) =>
+              navigate(
+                `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(eid)}`,
+              )
+            }
+            onOpenAsset={(aid) =>
+              navigate(
+                `/games/${encodeURIComponent(gameId)}/assets?assetId=${encodeURIComponent(aid)}`,
+              )
+            }
+            onOpenDocument={(did) => selectDocument(did)}
+          />
+        </div>
 
         {chunk.linkedEntityIds.length > 0 ? (
           <div className="glh-chunk-card-entities">
@@ -1153,7 +1214,7 @@ export function KnowledgePage() {
                       style={{ color: 'var(--glh-text-tertiary)' }}
                     />
                   }
-                  placeholder="筛选文档标题或文件名..."
+                  placeholder="按标题/文件名/目录筛选（正文检索请用「剧情检索」）"
                   onChange={(e) => setDocSearchInput(e.target.value)}
                 />
                 {statusCounts.error > 0 || onlyErrors ? (
@@ -1161,12 +1222,40 @@ export function KnowledgePage() {
                     size="small"
                     type={onlyErrors ? 'primary' : 'default'}
                     danger={!onlyErrors}
-                    onClick={() => setOnlyErrors((prev) => !prev)}
+                    onClick={() => {
+                      setOnlyErrors((prev) => !prev)
+                      setDocPage(1)
+                    }}
                   >
                     失败（{statusCounts.error}）
                   </Button>
                 ) : null}
               </div>
+
+              {(docListData?.folders.length ?? 0) > 0 || docFolderFilter !== null ? (
+                <div style={{ marginBottom: 8 }}>
+                  <TreeSelect
+                    allowClear
+                    size="small"
+                    style={{ width: '100%' }}
+                    placeholder="按目录层级筛选（含子目录）"
+                    value={docFolderFilter ?? undefined}
+                    treeData={toFolderTreeSelectData(docListData?.folders ?? [])}
+                    treeDefaultExpandAll
+                    prefix={
+                      <Folder
+                        size={13}
+                        strokeWidth={1.75}
+                        style={{ color: 'var(--glh-text-tertiary)' }}
+                      />
+                    }
+                    onChange={(val) => {
+                      setDocFolderFilter((val as string | undefined) ?? null)
+                      setDocPage(1)
+                    }}
+                  />
+                </div>
+              ) : null}
 
               <div className="glh-knowledge-quick-upload">
                 <div className="glh-knowledge-quick-upload-bar">
@@ -1235,62 +1324,108 @@ export function KnowledgePage() {
                     description={
                       totalAllDocs === 0
                         ? '当前游戏尚未导入知识文档'
-                        : '当前筛选条件下暂无匹配文档'
+                        : debouncedDocQuery
+                          ? '未按文档标题/文件名命中（左侧筛选不搜索正文切片）'
+                          : '当前筛选条件下暂无匹配文档'
                     }
-                    style={{ padding: '32px 12px' }}
-                  />
-                ) : (
-                  documents.map((doc) => {
-                    const isSelected = doc.id === selectedDocId
-                    return (
-                      <button
-                        key={doc.id}
-                        type="button"
-                        className={`glh-doc-list-item${isSelected ? ' glh-doc-list-item--selected' : ''}`}
-                        onClick={() => selectDocument(doc.id)}
+                    style={{ padding: '28px 12px' }}
+                  >
+                    {debouncedDocQuery ? (
+                      <Button
+                        size="small"
+                        type="primary"
+                        icon={<Search size={13} strokeWidth={1.75} />}
+                        onClick={() => {
+                          setLoreSearchSeedQuery(debouncedDocQuery)
+                          setLoreSearchOpen(true)
+                        }}
                       >
-                        <div className="glh-doc-list-item-top">
-                          <Text
-                            strong
-                            ellipsis
-                            style={{ fontSize: 13.5, flex: 1, textAlign: 'left' }}
-                          >
-                            {doc.title}
-                          </Text>
-                          <span className="glh-doc-format-stamp glh-mono">
-                            {DOCUMENT_FORMAT_LABELS[doc.sourceFormat]}
-                          </span>
-                        </div>
+                        在「剧情检索」中搜索正文
+                      </Button>
+                    ) : null}
+                  </Empty>
+                ) : (
+                  <>
+                    {documents.map((doc) => {
+                      const isSelected = doc.id === selectedDocId
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          className={`glh-doc-list-item${isSelected ? ' glh-doc-list-item--selected' : ''}`}
+                          onClick={() => selectDocument(doc.id)}
+                        >
+                          <div className="glh-doc-list-item-top">
+                            <Text
+                              strong
+                              ellipsis
+                              style={{ fontSize: 13.5, flex: 1, textAlign: 'left' }}
+                            >
+                              {doc.title}
+                            </Text>
+                            <span className="glh-doc-format-stamp glh-mono">
+                              {DOCUMENT_FORMAT_LABELS[doc.sourceFormat]}
+                            </span>
+                          </div>
 
-                        <div className="glh-doc-list-item-meta">
-                          <Space size={6} wrap>
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              {DOCUMENT_CATEGORY_LABELS[doc.category]}
-                            </Text>
-                            <Text type="secondary" style={{ fontSize: 12 }}>
-                              · {doc.chunkCount} 切片
-                            </Text>
-                            {doc.manualEditedCount > 0 ? (
-                              <Text type="warning" style={{ fontSize: 11.5 }}>
-                                · 精修 {doc.manualEditedCount}
+                          <div className="glh-doc-list-item-meta">
+                            <Space size={6} wrap>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                {DOCUMENT_CATEGORY_LABELS[doc.category]}
                               </Text>
-                            ) : null}
-                          </Space>
-                          {renderStatusBadge(doc.status)}
-                        </div>
+                              {doc.folderPath ? (
+                                <Text
+                                  type="secondary"
+                                  ellipsis
+                                  style={{ fontSize: 11.5, maxWidth: 140 }}
+                                >
+                                  · {doc.folderPath}
+                                </Text>
+                              ) : null}
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                · {doc.chunkCount} 切片
+                              </Text>
+                              {doc.manualEditedCount > 0 ? (
+                                <Text type="warning" style={{ fontSize: 11.5 }}>
+                                  · 精修 {doc.manualEditedCount}
+                                </Text>
+                              ) : null}
+                            </Space>
+                            {renderStatusBadge(doc.status)}
+                          </div>
 
-                        {doc.status === 'error' && doc.errorMessage ? (
-                          <Text
-                            type="danger"
-                            ellipsis
-                            style={{ fontSize: 11.5, display: 'block', marginTop: 4 }}
-                          >
-                            {doc.errorMessage}
-                          </Text>
-                        ) : null}
-                      </button>
-                    )
-                  })
+                          {doc.status === 'error' && doc.errorMessage ? (
+                            <Text
+                              type="danger"
+                              ellipsis
+                              style={{ fontSize: 11.5, display: 'block', marginTop: 4 }}
+                            >
+                              {doc.errorMessage}
+                            </Text>
+                          ) : null}
+                        </button>
+                      )
+                    })}
+
+                    {(docListData?.total ?? 0) > DOC_LIST_PAGE_SIZE || docPage > 1 ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'center',
+                          padding: '10px 4px 4px',
+                        }}
+                      >
+                        <Pagination
+                          simple
+                          size="small"
+                          current={docPage}
+                          pageSize={DOC_LIST_PAGE_SIZE}
+                          total={docListData?.total ?? 0}
+                          onChange={(nextPage) => setDocPage(nextPage)}
+                        />
+                      </div>
+                    ) : null}
+                  </>
                 )}
               </div>
             </div>
@@ -1356,6 +1491,11 @@ export function KnowledgePage() {
                           <Text type="secondary" style={{ fontSize: 12.5 }}>
                             原文件：{docDetail.sourceFilename}
                           </Text>
+                          {docDetail.folderPath ? (
+                            <Text type="secondary" style={{ fontSize: 12.5 }}>
+                              · 目录：{docDetail.folderPath}
+                            </Text>
+                          ) : null}
                           <Text type="secondary" style={{ fontSize: 12.5 }}>
                             · {formatFileSize(docDetail.fileSize)}
                           </Text>
@@ -1694,13 +1834,17 @@ export function KnowledgePage() {
         gameId={gameId}
         gameName={game.name}
         open={loreSearchOpen}
+        initialQuery={loreSearchSeedQuery}
         currentDocumentId={docDetail?.id ?? null}
         currentDocumentTitle={docDetail?.title ?? null}
         entities={entities}
         reindexing={isTriggeringReindex || hasActiveReindex}
         onTriggerReindex={() => void triggerGameReindex(gameId)}
         onLocateChunk={handleLocateSearchHit}
-        onClose={() => setLoreSearchOpen(false)}
+        onClose={() => {
+          setLoreSearchOpen(false)
+          setLoreSearchSeedQuery(undefined)
+        }}
       />
     </div>
   )

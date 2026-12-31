@@ -31,6 +31,7 @@ import {
   type SearchMeta,
 } from '../api/search'
 import { renderHighlightedText } from '../utils/highlightText'
+import { LoreContentRenderer } from './LoreContentRenderer'
 
 const { Text } = Typography
 
@@ -40,6 +41,7 @@ interface LoreSearchDrawerProps {
   gameId: string
   gameName: string
   open: boolean
+  initialQuery?: string
   currentDocumentId: string | null
   currentDocumentTitle: string | null
   entities: EntityListItem[]
@@ -53,6 +55,7 @@ export function LoreSearchDrawer({
   gameId,
   gameName,
   open,
+  initialQuery,
   currentDocumentId,
   currentDocumentTitle,
   entities,
@@ -62,6 +65,7 @@ export function LoreSearchDrawer({
   onClose,
 }: LoreSearchDrawerProps) {
   const [queryInput, setQueryInput] = useState('')
+  const [appliedInitialQuery, setAppliedInitialQuery] = useState<string | null>(null)
   const [category, setCategory] = useState<DocumentCategory | null>(null)
   const [onlyCurrentDoc, setOnlyCurrentDoc] = useState(false)
   const [topK, setTopK] = useState<number>(8)
@@ -79,12 +83,20 @@ export function LoreSearchDrawer({
   if (trackedGameId !== gameId) {
     setTrackedGameId(gameId)
     setQueryInput('')
+    setAppliedInitialQuery(null)
     setCategory(null)
     setOnlyCurrentDoc(false)
     setHits([])
     setMeta(null)
     setErrorMsg(null)
     setLastSearchedQuery(null)
+  }
+
+  if (open && initialQuery && initialQuery.trim() && appliedInitialQuery !== initialQuery) {
+    setAppliedInitialQuery(initialQuery)
+    setQueryInput(initialQuery.trim())
+  } else if (!open && appliedInitialQuery !== null) {
+    setAppliedInitialQuery(null)
   }
 
   useEffect(() => {
@@ -363,7 +375,12 @@ export function LoreSearchDrawer({
                 ) : null}
 
                 <div className="glh-lore-hit-body">
-                  {renderHighlightedText(hit.content, hit.matchedTerms)}
+                  <LoreContentRenderer
+                    gameId={gameId}
+                    content={hit.content}
+                    matchedTerms={hit.matchedTerms}
+                    entityNameMap={entityNameMap}
+                  />
                 </div>
 
                 <div className="glh-lore-hit-footer">

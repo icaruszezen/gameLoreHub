@@ -48,6 +48,13 @@ from app.services.model_client import (
     ModelClientService,
     ModelNotConfiguredError,
 )
+from app.services.reference_protocol import (
+    ReferenceResolveRequest,
+    ReferenceResolveResponse,
+    build_ref_uri,
+    extract_gamelore_references,
+    resolve_gamelore_references_sync,
+)
 from app.services.settings_service import SettingsService
 from app.services.text_segmentation import (
     build_chunk_index_text,
@@ -317,23 +324,24 @@ class SearchService:
         ctx = await self._context_manager.get_context(safe_id)
         return safe_id, record, ctx
 
+    async def resolve_references(
+        self,
+        game_id: str,
+        payload: ReferenceResolveRequest,
+    ) -> ReferenceResolveResponse:
+        """Resolve gamelore://asset|entity|document/<uuid> references within a single game."""
+        safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
+        return await ctx.run_read(
+            lambda conn: resolve_gamelore_references_sync(
+                conn,
+                game_id=safe_game_id,
+                text=payload.text,
+                uris=payload.uris,
+            )
+        )
+
     async def search(self, game_id: str, request: SearchRequest) -> SearchResponse:
         """Execute unified per-game search strictly isolated to one game's knowledge.db."""
-        # Preserve strict Task 6 semantic search & 409 mismatch contract for mode="assets".
-        if request.mode == "assets":
-            res = await self._asset_vector_service.search(game_id, request)
-            return res.model_copy(
-                update={
-                    "meta": res.meta.model_copy(
-                        update={
-                            "usedAssetVector": bool(res.meta.indexedAssetCount > 0),
-                            "assetsDegradedToLexical": False,
-                            "assetWarning": res.meta.warning,
-                        }
-                    )
-                }
-            )
-
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
         global_dim = raw_models.embedding.dimensions
@@ -343,6 +351,51 @@ class SearchService:
             else None
         )
         query_terms = extract_search_terms(request.query)
+
+        # Assets-only mode: vector-first with non-silent lexical fallback when Embedding is
+        # unconfigured/unindexed/unavailable, while still raising 409 on dimension mismatch.
+        if request.mode == "assets":
+            asset_outcome = await self._search_assets_with_fallback_ctx(
+                safe_game_id=safe_game_id,
+                game_record=game_record,
+                ctx=ctx,
+                request=request,
+                query_terms=query_terms,
+                global_dim=global_dim,
+                warning_prefix="已",
+                raise_on_dim_mismatch=True,
+            )
+
+            def _read_aux_for_assets(conn: sqlite3.Connection) -> tuple[ChunkVectorCoverage, int]:
+                c_cov = read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
+                e_cnt = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+                return c_cov, e_cnt
+
+            chunk_cov, total_entities = await ctx.run_read(_read_aux_for_assets)
+            return SearchResponse(
+                query=request.query,
+                mode=request.mode,
+                lore=[],
+                entities=[],
+                assets=asset_outcome.hits,
+                meta=SearchMetaResponse(
+                    usedRerank=False,
+                    embeddingMismatch=asset_outcome.embedding_mismatch,
+                    indexStatus=asset_outcome.index_status,
+                    embeddingModel=asset_outcome.embedding_model,
+                    embeddingDim=asset_outcome.embedding_dim,
+                    globalEmbeddingDim=global_dim,
+                    indexedAssetCount=asset_outcome.indexed_asset_count,
+                    totalAssetCount=asset_outcome.total_asset_count,
+                    indexedChunkCount=chunk_cov.indexed_chunk_count,
+                    totalChunkCount=chunk_cov.total_chunk_count,
+                    totalEntityCount=total_entities,
+                    usedAssetVector=asset_outcome.used_vector,
+                    assetsDegradedToLexical=asset_outcome.degraded_to_lexical,
+                    assetWarning=asset_outcome.warning,
+                    warning=asset_outcome.warning,
+                ),
+            )
 
         # Entities-only mode: zero Embedding calls, multi-field jieba + 1-hop relation web.
         if request.mode == "entities":
@@ -580,6 +633,7 @@ class SearchService:
         query_terms: list[str],
         global_dim: int | None,
         warning_prefix: str,
+        raise_on_dim_mismatch: bool = False,
     ) -> AssetSearchFallbackOutcome:
         def _read_asset_state(conn: sqlite3.Connection) -> tuple[Any, int]:
             cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
@@ -644,6 +698,8 @@ class SearchService:
                 asset_warning = assets_res.meta.warning
         except ConflictError as exc:
             if exc.code == "EMBEDDING_DIM_MISMATCH":
+                if raise_on_dim_mismatch:
+                    raise
                 embedding_mismatch = True
                 index_status = "dim_mismatch"
                 fallback_reason = (
@@ -1030,6 +1086,7 @@ class SearchService:
                 charCount=len(item.content),
                 tokenEstimate=item.token_estimate,
                 linkedEntityIds=item.linked_entity_ids,
+                referencedAssetIds=extract_gamelore_references(item.content).asset_ids,
                 isManualEdited=item.is_manual_edited,
                 embeddingStatus=item.embedding_status,
                 updatedAt=item.updated_at,
@@ -1249,7 +1306,7 @@ class SearchService:
         entity_rows = conn.execute(
             """
             SELECT
-                e.id, e.type, e.name, e.aliases_json, e.faction, e.summary,
+                e.id, e.type, e.name, e.folder_path, e.aliases_json, e.faction, e.summary,
                 e.personality_speech, e.visual_anchor, e.extra_json,
                 e.cover_asset_id, e.created_at, e.updated_at,
                 ca.id AS verified_cover_id
@@ -1634,6 +1691,7 @@ class SearchService:
                 id=eid,
                 type=row["type"],
                 name=str(row["name"]),
+                folderPath=str(row["folder_path"] or ""),
                 aliases=aliases,
                 faction=str(row["faction"]),
                 summary=str(row["summary"]),
@@ -1645,6 +1703,7 @@ class SearchService:
                 coverThumbUrl=_build_asset_thumb_url(game_id, effective_cover),
                 assetCount=asset_counts.get(eid, 0),
                 relationCount=len(all_entity_rels),
+                refUri=build_ref_uri("entity", eid),
                 createdAt=str(row["created_at"]),
                 updatedAt=str(row["updated_at"]),
             )
@@ -1707,7 +1766,7 @@ class SearchService:
                 ae.entity_id, ae.asset_id, ae.asset_role, ae.note, ae.sort_order,
                 ae.created_at AS bind_created_at,
                 a.original_name, a.mime_type, a.width, a.height,
-                a.tags_json, a.vlm_caption, a.vlm_status
+                a.tags_json, a.vlm_caption, a.vlm_caption_source, a.vlm_status
             FROM asset_entities ae
             INNER JOIN assets a ON a.id = ae.asset_id
             WHERE ae.entity_id IN ({placeholders})
@@ -1744,6 +1803,7 @@ class SearchService:
                         sortOrder=int(row["sort_order"]),
                         tags=_parse_json_str_list(row["tags_json"]),
                         vlmCaption=str(row["vlm_caption"]),
+                        vlmCaptionSource=row["vlm_caption_source"],
                         vlmStatus=row["vlm_status"],
                         thumbUrl=_build_asset_thumb_url(game_id, aid) or "",
                         fileUrl=_build_asset_file_url(game_id, aid),
@@ -1824,7 +1884,8 @@ class SearchService:
             SELECT
                 id, original_name, storage_name, thumb_name, mime_type,
                 file_size, width, height, sha256, tags_json,
-                vlm_caption, vlm_status, vlm_error, created_at, updated_at
+                vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                created_at, updated_at
             FROM assets
             ORDER BY created_at DESC, id ASC
             """
@@ -1952,10 +2013,12 @@ class SearchService:
                 sha256=str(row["sha256"]),
                 tags=row_tags,
                 vlmCaption=caption,
+                vlmCaptionSource=row["vlm_caption_source"],
                 vlmStatus=row["vlm_status"],
                 vlmError=row["vlm_error"],
                 thumbUrl=f"/api/v1/games/{game_id}/assets/{aid}/thumb",
                 fileUrl=f"/api/v1/games/{game_id}/assets/{aid}/file",
+                refUri=build_ref_uri("asset", aid),
                 isGameCover=(game_record.cover_asset_id == aid),
                 coverEntityIds=cover_map.get(aid, []),
                 entities=row_bindings,

@@ -40,6 +40,7 @@ import {
   getDefaultAssetRoleForEntityType,
   replaceAssetEntities,
   updateAsset,
+  VLM_CAPTION_SOURCE_LABELS,
   VLM_STATUS_LABELS,
   type AssetDetail,
   type AssetEntityBindingInput,
@@ -242,13 +243,14 @@ function AssetDrawerBody({
     }
   }, [assetId, gameId, isAssetVlmActive, onMutated, syncFormFromDetail])
 
-  const handleTriggerSingleVlm = async () => {
+  const executeSingleVlm = async (overwriteManual: boolean) => {
     if (!detail) return
     setTriggeringVlm(true)
     try {
       const res = await triggerVlmBatch(gameId, {
         assetIds: [detail.id],
         force: true,
+        overwriteManual,
       })
       if (res.queuedCount > 0) {
         message.success('已加入语义打标队列，完成后将自动刷新画面描述与向量')
@@ -270,6 +272,23 @@ function AssetDrawerBody({
     } finally {
       setTriggeringVlm(false)
     }
+  }
+
+  const handleTriggerSingleVlm = () => {
+    if (!detail) return
+    if (detail.vlmCaptionSource === 'manual' && detail.vlmCaption.trim().length > 0) {
+      modal.confirm({
+        title: '覆盖当前人工精修的画面描述？',
+        content:
+          '该素材的画面语义描述（vlmCaption）已由人工精修保存，默认受保护。确认重新打标将使用 VLM 生成结果替换当前描述。',
+        okText: '确认覆盖并打标',
+        cancelText: '取消',
+        okButtonProps: { danger: true },
+        onOk: () => executeSingleVlm(true),
+      })
+      return
+    }
+    void executeSingleVlm(false)
   }
 
   const reportVectorSyncFeedback = useCallback(
@@ -714,6 +733,23 @@ function AssetDrawerBody({
                 type="secondary"
                 style={{ display: 'block', fontSize: 12, marginBottom: 2 }}
               >
+                站内 Markdown 引用协议（可直接粘贴到剧情文档）
+              </Text>
+              <Text
+                code
+                copyable={{
+                  text: `![${detail.originalName}](${detail.refUri || `gamelore://asset/${detail.id}`})`,
+                }}
+                style={{ fontSize: 11.5 }}
+              >
+                {detail.refUri || `gamelore://asset/${detail.id}`}
+              </Text>
+            </div>
+            <div>
+              <Text
+                type="secondary"
+                style={{ display: 'block', fontSize: 12, marginBottom: 2 }}
+              >
                 SHA-256 内容指纹
               </Text>
               <Text
@@ -1046,8 +1082,27 @@ function AssetDrawerBody({
 
           <Form.Item
             name="vlmCaption"
-            label="画面语义描述（VLM Caption）"
-            extra="记录画风、人物服饰外观、构图景别、天气光影与关键物件；保存后将即时重算本图的以文搜图向量。"
+            label={
+              <Space size={8} align="center">
+                <span>画面语义描述（VLM Caption）</span>
+                {detail.vlmCaptionSource && detail.vlmCaptionSource !== 'none' ? (
+                  <Tag
+                    variant="outlined"
+                    color={
+                      detail.vlmCaptionSource === 'manual'
+                        ? 'warning'
+                        : detail.vlmCaptionSource === 'imported'
+                          ? 'processing'
+                          : 'default'
+                    }
+                    style={{ marginInlineEnd: 0, fontSize: 11 }}
+                  >
+                    来源：{VLM_CAPTION_SOURCE_LABELS[detail.vlmCaptionSource]}
+                  </Tag>
+                ) : null}
+              </Space>
+            }
+            extra="记录画风、人物服饰外观、构图景别、天气光影与关键物件；手工保存后将标记为「人工精修」并在批量 VLM 中默认防覆写。"
             rules={[{ max: 4000, message: '画面描述最多 4000 个字符' }]}
             style={{ marginBottom: 10 }}
           >

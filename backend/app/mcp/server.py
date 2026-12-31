@@ -30,6 +30,7 @@ from app.schemas.search import DocumentCategory, EntitySearchHitResponse, Search
 from app.services.asset_service import AssetService
 from app.services.entity_service import EntityService
 from app.services.game_service import GameService
+from app.services.reference_protocol import ReferenceResolveRequest, build_ref_uri
 from app.services.search_service import SearchService
 from app.services.text_segmentation import extract_search_terms
 
@@ -182,8 +183,10 @@ def _serialize_entity_detail(
     """Serialize a full entity card with relations and bound visual assets for MCP."""
     payload: dict[str, Any] = {
         "entityId": detail.id,
+        "refUri": build_ref_uri("entity", detail.id),
         "type": detail.type,
         "name": detail.name,
+        "folderPath": detail.folderPath,
         "aliases": detail.aliases,
         "faction": detail.faction,
         "summary": detail.summary,
@@ -222,6 +225,7 @@ def _serialize_entity_detail(
         "assets": [
             {
                 "assetId": asset.assetId,
+                "refUri": build_ref_uri("asset", asset.assetId),
                 "originalName": asset.originalName,
                 "assetRole": asset.assetRole,
                 "note": asset.note,
@@ -230,6 +234,7 @@ def _serialize_entity_detail(
                 "mimeType": asset.mimeType,
                 "tags": asset.tags,
                 "vlmCaption": asset.vlmCaption,
+                "vlmCaptionSource": asset.vlmCaptionSource,
                 "vlmStatus": asset.vlmStatus,
                 "filePath": asset.fileUrl,
                 "thumbPath": asset.thumbUrl,
@@ -343,6 +348,35 @@ def create_mcp_server(
                 useRerank=effective_rerank,
             )
             response = await search_service.search(safe_game_id, request)
+            all_ref_asset_ids = list(
+                dict.fromkeys(
+                    aid for hit in response.lore for aid in hit.referencedAssetIds
+                )
+            )
+            referenced_assets: list[dict[str, Any]] = []
+            if all_ref_asset_ids:
+                resolved = await search_service.resolve_references(
+                    safe_game_id,
+                    ReferenceResolveRequest(
+                        uris=[build_ref_uri("asset", aid) for aid in all_ref_asset_ids]
+                    ),
+                )
+                referenced_assets = [
+                    {
+                        "assetId": item.assetId,
+                        "refUri": item.uri,
+                        "originalName": item.originalName,
+                        "mimeType": item.mimeType,
+                        "width": item.width,
+                        "height": item.height,
+                        "tags": item.tags,
+                        "vlmCaption": item.vlmCaption,
+                        "vlmCaptionSource": item.vlmCaptionSource,
+                        "filePath": item.fileUrl,
+                        "thumbPath": item.thumbUrl,
+                    }
+                    for item in resolved.assets
+                ]
             return {
                 "gameId": safe_game_id,
                 "query": response.query,
@@ -353,6 +387,7 @@ def create_mcp_server(
                     {
                         "chunkId": hit.chunkId,
                         "documentId": hit.documentId,
+                        "documentRefUri": build_ref_uri("document", hit.documentId),
                         "documentTitle": hit.documentTitle,
                         "documentCategory": hit.documentCategory,
                         "seqIndex": hit.seqIndex,
@@ -361,6 +396,7 @@ def create_mcp_server(
                         "charCount": hit.charCount,
                         "tokenEstimate": hit.tokenEstimate,
                         "linkedEntityIds": hit.linkedEntityIds,
+                        "referencedAssetIds": hit.referencedAssetIds,
                         "isManualEdited": hit.isManualEdited,
                         "score": hit.score,
                         "rrfScore": hit.rrfScore,
@@ -373,6 +409,7 @@ def create_mcp_server(
                     }
                     for hit in response.lore
                 ],
+                "referencedAssets": referenced_assets,
                 "meta": {
                     "usedRerank": response.meta.usedRerank,
                     "usedVector": response.meta.usedVector,
@@ -561,6 +598,7 @@ def create_mcp_server(
                 "items": [
                     {
                         "assetId": hit.asset.id,
+                        "refUri": build_ref_uri("asset", hit.asset.id),
                         "originalName": hit.asset.originalName,
                         "width": hit.asset.width,
                         "height": hit.asset.height,
@@ -568,6 +606,7 @@ def create_mcp_server(
                         "fileSize": hit.asset.fileSize,
                         "tags": hit.asset.tags,
                         "vlmCaption": hit.asset.vlmCaption,
+                        "vlmCaptionSource": hit.asset.vlmCaptionSource,
                         "vlmStatus": hit.asset.vlmStatus,
                         "score": hit.score,
                         "distance": hit.distance,
@@ -631,6 +670,7 @@ def create_mcp_server(
             metadata = {
                 "gameId": safe_game_id,
                 "assetId": detail.id,
+                "refUri": build_ref_uri("asset", detail.id),
                 "originalName": detail.originalName,
                 "width": detail.width,
                 "height": detail.height,
@@ -641,6 +681,7 @@ def create_mcp_server(
                 "thumbPath": detail.thumbUrl,
                 "tags": detail.tags,
                 "vlmCaption": detail.vlmCaption,
+                "vlmCaptionSource": detail.vlmCaptionSource,
                 "vlmStatus": detail.vlmStatus,
                 "entities": [
                     {

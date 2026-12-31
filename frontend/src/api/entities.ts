@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import type { FolderTreeNode } from './documents'
 import type { DeleteResultResponse } from './games'
 
 export type EntityType = 'character' | 'scene' | 'prop' | 'faction' | 'concept'
@@ -13,6 +14,7 @@ export type AssetRole =
   | 'cg_screenshot'
   | 'other'
 export type VlmStatus = 'none' | 'queued' | 'running' | 'done' | 'error'
+export type VlmCaptionSource = 'none' | 'vlm' | 'manual' | 'imported'
 
 export interface EntitySummary {
   id: string
@@ -51,6 +53,7 @@ export interface EntityBoundAssetItem {
   sortOrder: number
   tags: string[]
   vlmCaption: string
+  vlmCaptionSource?: VlmCaptionSource
   vlmStatus: VlmStatus
   thumbUrl: string
   fileUrl: string
@@ -61,6 +64,7 @@ export interface EntityListItem {
   id: string
   type: EntityType
   name: string
+  folderPath: string
   aliases: string[]
   faction: string
   summary: string
@@ -72,6 +76,7 @@ export interface EntityListItem {
   coverThumbUrl: string | null
   assetCount: number
   relationCount: number
+  refUri: string
   createdAt: string
   updatedAt: string
 }
@@ -79,9 +84,14 @@ export interface EntityListItem {
 export interface EntityListResponse {
   items: EntityListItem[]
   total: number
+  totalAll: number
+  page: number
+  pageSize: number
   typeCounts: Record<EntityType, number>
   factions: string[]
   factionSuggestions: string[]
+  folderCounts: Record<string, number>
+  folders: FolderTreeNode[]
 }
 
 export interface EntityDetail extends EntityListItem {
@@ -92,6 +102,7 @@ export interface EntityDetail extends EntityListItem {
 export interface EntityCreatePayload {
   type: EntityType
   name: string
+  folderPath?: string
   aliases?: string[]
   faction?: string
   summary?: string
@@ -104,6 +115,7 @@ export interface EntityCreatePayload {
 export interface EntityUpdatePayload {
   type?: EntityType
   name?: string
+  folderPath?: string
   aliases?: string[]
   faction?: string
   summary?: string
@@ -125,6 +137,30 @@ export interface EntityListQuery {
   type?: EntityType | null
   q?: string | null
   faction?: string | null
+  folderPath?: string | null
+  recursive?: boolean
+  page?: number
+  pageSize?: number
+}
+
+export interface RelationListQuery {
+  entityId?: string | null
+  sourceEntityId?: string | null
+  targetEntityId?: string | null
+  relationType?: string | null
+  stage?: string | null
+  q?: string | null
+  page?: number
+  pageSize?: number
+}
+
+export interface RelationListResponse {
+  items: EntityRelationItem[]
+  total: number
+  totalAll: number
+  page: number
+  pageSize: number
+  relationTypes: string[]
 }
 
 export interface EntityTypeFieldConfig {
@@ -278,6 +314,18 @@ export function listEntities(
   if (query?.faction && query.faction.trim().length > 0) {
     params.set('faction', query.faction.trim())
   }
+  if (query?.folderPath !== undefined && query.folderPath !== null) {
+    params.set('folderPath', query.folderPath)
+  }
+  if (query?.recursive !== undefined) {
+    params.set('recursive', String(query.recursive))
+  }
+  if (query?.page && query.page > 1) {
+    params.set('page', String(query.page))
+  }
+  if (query?.pageSize) {
+    params.set('pageSize', String(query.pageSize))
+  }
   const suffix = params.toString() ? `?${params.toString()}` : ''
   return apiRequest<EntityListResponse>(
     `/api/v1/games/${encodeURIComponent(gameId)}/entities${suffix}`,
@@ -332,6 +380,27 @@ export function deleteEntity(
   return apiRequest<DeleteResultResponse>(
     `/api/v1/games/${encodeURIComponent(gameId)}/entities/${encodeURIComponent(entityId)}`,
     { method: 'DELETE' },
+  )
+}
+
+export function listRelations(
+  gameId: string,
+  query?: RelationListQuery,
+  signal?: AbortSignal,
+): Promise<RelationListResponse> {
+  const params = new URLSearchParams()
+  if (query?.entityId) params.set('entityId', query.entityId)
+  if (query?.sourceEntityId) params.set('sourceEntityId', query.sourceEntityId)
+  if (query?.targetEntityId) params.set('targetEntityId', query.targetEntityId)
+  if (query?.relationType) params.set('relationType', query.relationType)
+  if (query?.stage) params.set('stage', query.stage)
+  if (query?.q && query.q.trim().length > 0) params.set('q', query.q.trim())
+  if (query?.page && query.page > 1) params.set('page', String(query.page))
+  if (query?.pageSize) params.set('pageSize', String(query.pageSize))
+  const suffix = params.toString() ? `?${params.toString()}` : ''
+  return apiRequest<RelationListResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/relations${suffix}`,
+    { signal },
   )
 }
 

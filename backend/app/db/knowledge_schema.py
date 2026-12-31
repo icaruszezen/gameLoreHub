@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from app.errors import BadRequestError
 
-KNOWLEDGE_SCHEMA_VERSION = "1"
+KNOWLEDGE_SCHEMA_VERSION = "2"
 MAX_EMBEDDING_DIM = 65536
 
 KNOWLEDGE_BASE_SCHEMA_SQL = """
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS entities (
     visual_anchor TEXT NOT NULL DEFAULT '',
     extra_json TEXT NOT NULL DEFAULT '{}',
     cover_asset_id TEXT,
+    folder_path TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS entities (
 CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
 CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name);
 CREATE INDEX IF NOT EXISTS idx_entities_faction ON entities(faction);
+CREATE INDEX IF NOT EXISTS idx_entities_folder_path ON entities(folder_path);
 
 CREATE TABLE IF NOT EXISTS entity_relations (
     id TEXT PRIMARY KEY,
@@ -57,6 +59,8 @@ CREATE TABLE IF NOT EXISTS documents (
     source_filename TEXT NOT NULL DEFAULT '',
     source_format TEXT NOT NULL CHECK (source_format IN ('md', 'txt', 'pdf', 'docx', 'json')),
     raw_path TEXT NOT NULL DEFAULT '',
+    folder_path TEXT NOT NULL DEFAULT '',
+    content_sha256 TEXT NOT NULL DEFAULT '',
     chunk_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (
         status IN ('pending', 'indexing', 'ready', 'error')
@@ -67,6 +71,8 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE INDEX IF NOT EXISTS idx_documents_category ON documents(category);
+CREATE INDEX IF NOT EXISTS idx_documents_folder_path ON documents(folder_path);
+CREATE INDEX IF NOT EXISTS idx_documents_content_sha256 ON documents(content_sha256);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id TEXT PRIMARY KEY,
@@ -102,6 +108,9 @@ CREATE TABLE IF NOT EXISTS assets (
     sha256 TEXT NOT NULL UNIQUE,
     tags_json TEXT NOT NULL DEFAULT '[]',
     vlm_caption TEXT NOT NULL DEFAULT '',
+    vlm_caption_source TEXT NOT NULL DEFAULT 'none' CHECK (
+        vlm_caption_source IN ('none', 'vlm', 'manual', 'imported')
+    ),
     vlm_status TEXT NOT NULL DEFAULT 'none' CHECK (
         vlm_status IN ('none', 'queued', 'running', 'done', 'error')
     ),
@@ -111,6 +120,7 @@ CREATE TABLE IF NOT EXISTS assets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_assets_vlm_status ON assets(vlm_status);
+CREATE INDEX IF NOT EXISTS idx_assets_vlm_caption_source ON assets(vlm_caption_source);
 CREATE INDEX IF NOT EXISTS idx_assets_created_at ON assets(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS asset_entities (
@@ -232,6 +242,74 @@ def recreate_vector_tables_sync(
     conn.execute("DROP TABLE IF EXISTS chunks_vec;")
     conn.execute("DROP TABLE IF EXISTS assets_vec;")
     ensure_vector_tables_sync(conn, embedding_dim=dim, embedding_model=embedding_model)
+
+
+def _table_columns_sync(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def migrate_knowledge_schema_sync(conn: sqlite3.Connection) -> bool:
+    """Idempotently migrate existing v1 knowledge.db files to the latest schema version.
+
+    Returns True if any DDL or metadata upgrade was applied.
+    """
+    changed = False
+
+    entity_cols = _table_columns_sync(conn, "entities")
+    if entity_cols and "folder_path" not in entity_cols:
+        conn.execute("ALTER TABLE entities ADD COLUMN folder_path TEXT NOT NULL DEFAULT '';")
+        changed = True
+    if entity_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entities_folder_path ON entities(folder_path);"
+        )
+
+    doc_cols = _table_columns_sync(conn, "documents")
+    if doc_cols and "folder_path" not in doc_cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN folder_path TEXT NOT NULL DEFAULT '';")
+        changed = True
+    if doc_cols and "content_sha256" not in doc_cols:
+        conn.execute("ALTER TABLE documents ADD COLUMN content_sha256 TEXT NOT NULL DEFAULT '';")
+        changed = True
+    if doc_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_folder_path ON documents(folder_path);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_content_sha256 ON documents(content_sha256);"
+        )
+
+    asset_cols = _table_columns_sync(conn, "assets")
+    if asset_cols and "vlm_caption_source" not in asset_cols:
+        conn.execute(
+            "ALTER TABLE assets ADD COLUMN vlm_caption_source TEXT NOT NULL DEFAULT 'none';"
+        )
+        # Backfill legacy non-empty captions cleanly: done -> 'vlm', manual/other -> 'manual'.
+        conn.execute(
+            """
+            UPDATE assets
+            SET vlm_caption_source = CASE
+                WHEN TRIM(vlm_caption) = '' THEN 'none'
+                WHEN vlm_status = 'done' THEN 'vlm'
+                ELSE 'manual'
+            END
+            """
+        )
+        changed = True
+    if asset_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_assets_vlm_caption_source "
+            "ON assets(vlm_caption_source);"
+        )
+
+    meta_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    current_ver = str(meta_row["value"]) if meta_row is not None else None
+    if current_ver != KNOWLEDGE_SCHEMA_VERSION:
+        set_meta_sync(conn, "schema_version", KNOWLEDGE_SCHEMA_VERSION)
+        changed = True
+
+    return changed
 
 
 def init_knowledge_schema_sync(

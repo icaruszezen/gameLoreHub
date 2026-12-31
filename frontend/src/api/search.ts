@@ -74,6 +74,7 @@ export interface LoreSearchHit {
   charCount: number
   tokenEstimate: number
   linkedEntityIds: string[]
+  referencedAssetIds: string[]
   isManualEdited: boolean
   embeddingStatus: ChunkEmbeddingStatus
   updatedAt: string
@@ -134,6 +135,64 @@ export interface SearchResponse {
   entities: EntitySearchHit[]
   assets: AssetSearchHit[]
   meta: SearchMeta
+}
+
+export interface ResolvedAssetReference {
+  uri: string
+  assetId: string
+  originalName: string
+  mimeType: string
+  width: number
+  height: number
+  tags: string[]
+  vlmCaption: string
+  vlmCaptionSource: string
+  thumbUrl: string
+  fileUrl: string
+}
+
+export interface ResolvedEntityReference {
+  uri: string
+  entityId: string
+  type: string
+  name: string
+  faction: string
+  summary: string
+  coverThumbUrl: string | null
+}
+
+export interface ResolvedDocumentReference {
+  uri: string
+  documentId: string
+  title: string
+  category: string
+  folderPath: string
+  chunkCount: number
+}
+
+export interface ReferenceResolveResponse {
+  gameId: string
+  uris: string[]
+  assets: ResolvedAssetReference[]
+  entities: ResolvedEntityReference[]
+  documents: ResolvedDocumentReference[]
+  missingUris: string[]
+}
+
+export function resolveReferences(
+  gameId: string,
+  payload: { text?: string; uris?: string[] },
+  signal?: AbortSignal,
+): Promise<ReferenceResolveResponse> {
+  return apiRequest<ReferenceResolveResponse>(
+    `/api/v1/games/${encodeURIComponent(gameId)}/references/resolve`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  )
 }
 
 export function searchGame(

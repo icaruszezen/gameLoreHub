@@ -24,11 +24,16 @@ from app.schemas.documents import (
     DocumentReparseResponse,
     DocumentStatus,
     DocumentUpdateRequest,
+    DocumentUploadManifestItem,
     DocumentUploadResponse,
     JsonMappingInput,
 )
 from app.schemas.games import DeleteResultResponse
-from app.services.chunking import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
+from app.services.chunking import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_CHUNK_SIZE,
+)
 from app.services.document_service import DocumentService
 
 router = APIRouter(prefix="/api/v1/games/{game_id}", tags=["documents"])
@@ -63,12 +68,74 @@ def _parse_json_mapping(raw_mapping: str | None) -> JsonMappingInput | None:
         ) from exc
 
 
+def _parse_document_manifest(
+    raw_manifest: str | None,
+) -> list[DocumentUploadManifestItem] | dict[str, DocumentUploadManifestItem] | None:
+    if raw_manifest is None:
+        return None
+    cleaned = raw_manifest.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise BadRequestError(
+            "manifest 参数不是合法的 JSON 字符串",
+            code="INVALID_MANIFEST",
+        ) from exc
+
+    if isinstance(parsed, dict) and "items" in parsed and isinstance(parsed["items"], list):
+        parsed = parsed["items"]
+
+    if isinstance(parsed, list):
+        items: list[DocumentUploadManifestItem] = []
+        for idx, entry in enumerate(parsed):
+            if not isinstance(entry, dict):
+                raise BadRequestError(
+                    f"manifest 第 {idx + 1} 项必须为 JSON 对象",
+                    code="INVALID_MANIFEST",
+                )
+            try:
+                items.append(DocumentUploadManifestItem.model_validate(entry))
+            except ValidationError as exc:
+                raise BadRequestError(
+                    f"manifest 第 {idx + 1} 项校验失败",
+                    code="INVALID_MANIFEST",
+                    details=exc.errors(),
+                ) from exc
+        return items
+
+    if isinstance(parsed, dict):
+        mapping: dict[str, DocumentUploadManifestItem] = {}
+        for key, entry in parsed.items():
+            if not isinstance(entry, dict):
+                raise BadRequestError(
+                    f"manifest 键「{key}」对应的值必须为 JSON 对象",
+                    code="INVALID_MANIFEST",
+                )
+            try:
+                mapping[str(key)] = DocumentUploadManifestItem.model_validate(entry)
+            except ValidationError as exc:
+                raise BadRequestError(
+                    f"manifest 键「{key}」校验失败",
+                    code="INVALID_MANIFEST",
+                    details=exc.errors(),
+                ) from exc
+        return mapping
+
+    raise BadRequestError(
+        "manifest 必须为 JSON 数组或以文件名为键的 JSON 对象",
+        code="INVALID_MANIFEST",
+    )
+
+
 def _build_attachment_content_disposition(filename: str) -> str:
+    download_name = filename.replace("/", "_").replace("\\", "_")
     safe_ascii = "".join(
         ch if 32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"} else "_"
-        for ch in filename
+        for ch in download_name
     ).strip() or "document"
-    encoded = quote(filename, safe="")
+    encoded = quote(download_name, safe="")
     return f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}"
 
 
@@ -76,40 +143,73 @@ def _build_attachment_content_disposition(filename: str) -> str:
     "/documents/upload",
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_200_OK,
-    summary="批量上传知识文档（MD/TXT/PDF/DOCX/JSON，触发异步解析切片与索引）",
+    summary="批量上传知识文档（MD/TXT/PDF/DOCX/JSON，SHA-256 去重，触发异步解析切片与索引）",
 )
 async def upload_documents(
     game_id: str,
     request: Request,
     files: Annotated[list[UploadFile], File(description="待导入的一个或多个知识文档文件")],
     category: Annotated[DocumentCategory, Form()] = "worldview",
+    folder_path: Annotated[str, Form(alias="folderPath")] = "",
+    extract_folder_from_path: Annotated[bool, Form(alias="extractFolderFromPath")] = False,
+    manifest: Annotated[str | None, Form()] = None,
     json_mapping: Annotated[str | None, Form(alias="jsonMapping")] = None,
     chunk_size: Annotated[int, Form(alias="chunkSize")] = DEFAULT_CHUNK_SIZE,
     chunk_overlap: Annotated[int, Form(alias="chunkOverlap")] = DEFAULT_CHUNK_OVERLAP,
+    min_chunk_size: Annotated[int, Form(alias="minChunkSize")] = DEFAULT_MIN_CHUNK_SIZE,
 ) -> DocumentUploadResponse:
     """Upload one or more lore documents and launch a per-game doc_ingest background job."""
     parsed_mapping = _parse_json_mapping(json_mapping)
+    parsed_manifest = _parse_document_manifest(manifest)
     return await _get_document_service(request).upload_documents(
         game_id,
         files=files,
         category=category,
+        folder_path=folder_path,
+        extract_folder_from_path=extract_folder_from_path,
+        manifest=parsed_manifest,
         json_mapping=parsed_mapping,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
+        min_chunk_size=min_chunk_size,
     )
 
 
 @router.get(
     "/documents",
     response_model=DocumentListResponse,
-    summary="查询单游戏知识文档列表（含分类/状态统计与切片向量索引覆盖度）",
+    summary="分页查询单游戏知识文档列表（含目录层级树、分类/状态统计与切片向量覆盖度）",
 )
 async def list_documents(
     game_id: str,
     request: Request,
     category: Annotated[DocumentCategory | None, Query()] = None,
     doc_status: Annotated[DocumentStatus | None, Query(alias="status")] = None,
-    q: Annotated[str | None, Query(max_length=200)] = None,
+    folder_path: Annotated[
+        str | None,
+        Query(
+            alias="folderPath",
+            max_length=300,
+            description="按目录层级路径筛选，留空字符串配合 recursive=false 仅查根目录",
+        ),
+    ] = None,
+    recursive: Annotated[
+        bool,
+        Query(description="当指定 folderPath 时，true 包含子目录文档，false 仅返回该目录直属文档"),
+    ] = True,
+    q: Annotated[
+        str | None,
+        Query(
+            max_length=200,
+            description=(
+                "仅按文档标题（title）、原文件名（sourceFilename）与目录路径（folderPath）"
+                "模糊筛选；如需检索正文切片或语义问答，请调用 "
+                "POST /api/v1/games/{gameId}/search（mode='lore'）"
+            ),
+        ),
+    ] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=500)] = 50,
 ) -> DocumentListResponse:
     """List documents inside a single game's isolated knowledge.db."""
     return await _get_document_service(request).list_documents(
@@ -117,6 +217,10 @@ async def list_documents(
         category=category,
         status=doc_status,
         q=q,
+        folder_path=folder_path,
+        recursive=recursive,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -248,7 +352,10 @@ async def create_document_chunk(
 @router.patch(
     "/chunks/{chunk_id}",
     response_model=ChunkMutationResponse,
-    summary="精修单条知识切片（置 is_manual_edited=1 并增量更新 FTS5 与 sqlite-vec）",
+    summary=(
+        "精修单条知识切片（正文/标题变更时置 is_manual_edited=1 并增量同步索引；"
+        "仅改关联实体不误置手工标记）"
+    ),
 )
 async def update_chunk(
     game_id: str,

@@ -582,9 +582,15 @@ def test_real_mcp_client_e2e_two_games_isolation_and_preview(tmp_path: Path) -> 
                     assert ent_alias["total"] >= 1
                     lin_card = ent_alias["items"][0]
                     assert lin_card["entityId"] == seeded["lin"]["id"]
+                    assert lin_card["refUri"] == f"gamelore://entity/{seeded['lin']['id']}"
                     assert len(lin_card["relations"]) == 2
                     assert len(lin_card["assets"]) == 1
                     assert lin_card["assets"][0]["assetId"] == seeded["lin_asset_id"]
+                    assert (
+                        lin_card["assets"][0]["refUri"]
+                        == f"gamelore://asset/{seeded['lin_asset_id']}"
+                    )
+                    assert lin_card["assets"][0]["vlmCaptionSource"] == "manual"
                     assert lin_card["assets"][0]["assetRole"] == "default_portrait"
                     assert (
                         lin_card["assets"][0]["filePath"]

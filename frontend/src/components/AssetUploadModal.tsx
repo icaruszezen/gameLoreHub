@@ -26,6 +26,7 @@ import {
   ASSET_ROLE_LIST,
   formatFileSize,
   getDefaultAssetRoleForEntityType,
+  MAX_UPLOAD_ASSETS_PER_BATCH,
   uploadAssets,
   type AssetUploadResponse,
 } from '../api/assets'
@@ -177,6 +178,10 @@ function AssetUploadModalInner({
       .filter((file): file is NonNullable<UploadFile['originFileObj']> => Boolean(file))
     if (rawFiles.length === 0) {
       setErrorMsg('请先选择或拖拽至少一张图片文件')
+      return
+    }
+    if (rawFiles.length > MAX_UPLOAD_ASSETS_PER_BATCH) {
+      setErrorMsg(`单次批量上传最多支持 ${MAX_UPLOAD_ASSETS_PER_BATCH} 张图片素材，请分批上传`)
       return
     }
 
@@ -362,7 +367,8 @@ function AssetUploadModalInner({
                   点击或拖拽图片文件到此处批量上传
                 </Text>
                 <Text type="secondary" style={{ fontSize: 12.5 }}>
-                  支持 PNG / JPEG / WebP / GIF / BMP / TIFF（单张上限 50MB）· 自动按 SHA-256 去重并生成 400px WebP 缩略图
+                  支持 PNG / JPEG / WebP / GIF / BMP / TIFF（单张上限 50MB，单批最多{' '}
+                  {MAX_UPLOAD_ASSETS_PER_BATCH} 张）· 自动按 SHA-256 去重并生成 400px WebP 缩略图
                 </Text>
               </div>
             </Upload.Dragger>
@@ -370,8 +376,12 @@ function AssetUploadModalInner({
             {stagedFiles.length > 0 ? (
               <div className="glh-staged-file-list">
                 <div className="glh-staged-file-head">
-                  <Text type="secondary" style={{ fontSize: 12.5 }}>
-                    已选择 {stagedFiles.length} 张待上传图片
+                  <Text
+                    type={stagedFiles.length > MAX_UPLOAD_ASSETS_PER_BATCH ? 'danger' : 'secondary'}
+                    style={{ fontSize: 12.5 }}
+                  >
+                    已选择 {stagedFiles.length} / {MAX_UPLOAD_ASSETS_PER_BATCH} 张待上传图片
+                    {stagedFiles.length > MAX_UPLOAD_ASSETS_PER_BATCH ? '（超出单批上限，请移除部分文件）' : ''}
                   </Text>
                   <Button
                     type="link"

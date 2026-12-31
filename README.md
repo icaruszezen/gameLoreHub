@@ -89,7 +89,31 @@ make start
 python3 scripts/start.py --host 0.0.0.0 --port 8000
 ```
 
-### 4. 代码检查、测试与 MCP 端到端自检
+### 4. Docker 单容器部署（数据持久化）
+
+如果不希望在宿主机配置 Python / Node 环境，可直接用 Docker Compose 运行单容器生产镜像（内置前端静态产物、FastAPI、`sqlite-vec` 与 `/mcp`）：
+
+```bash
+# 构建镜像并在后台启动（默认将宿主机 ./data 挂载到容器 /app/data，暴露 0.0.0.0:8000）
+make docker-up
+# 等价于：docker compose up -d --build
+
+# 查看日志 / 优雅停机（自动触发 SQLite WAL 刷盘关闭）
+make docker-logs
+make docker-down
+```
+
+关键配置与持久化说明：
+
+- **数据持久化目录**：默认将宿主机 `./data` 绑定挂载到容器 `/app/data`，保留完整的「一游戏一独立目录」结构，可直接备份、拷贝或迁移单个 `data/games/<gameId>/` 文件夹；也可在 `.env` 中设置 `GAMELORE_HOST_DATA_DIR=/your/path` 指定其他宿主机本地路径（SQLite WAL 需挂载在支持 POSIX 文件锁的本地磁盘上，避免 NFS/SMB）。若在 **OrbStack Linux 虚拟机**内调用共享 Docker 引擎，`make docker-up` 会自动转换为 `/mnt/machines/<虚拟机名>/.../data`；若直接运行 `docker compose up -d`，请在 `.env` 中显式将 `GAMELORE_HOST_DATA_DIR` 设为该路径。
+- **权限自动对齐**：容器入口脚本（`docker/entrypoint.sh`）会自动探测挂载目录 `/app/data` 的宿主机 UID/GID 并降权以非 root 运行，零配置兼容 Linux / macOS / OrbStack 宿主机；如需显式指定，可在 `.env` 中配置 `PUID`、`PGID`。
+- **端口与安全暴露**：默认映射 `0.0.0.0:8000` 便于局域网设备与外部 MCP 客户端接入；因当前管理后台与 `/mcp` 无鉴权，如仅本机使用，建议在 `.env` 中设置 `GAMELORE_DOCKER_BIND_HOST=127.0.0.1`（及可选 `GAMELORE_DOCKER_PORT=8000`）。
+- **连接宿主机本地模型（Ollama / vLLM）**：Compose 默认注入 `host.docker.internal:host-gateway`，在 Web 设置页填写宿主机模型地址时，将 `127.0.0.1` 替换为 `host.docker.internal`（如 `http://host.docker.internal:11434/v1`）。
+- **单进程单 Worker 与优雅停机**：后端单游戏 SQLite 写锁与异步任务队列位于进程内存中，请勿修改为多 worker；停服请使用 `docker compose down` / `docker stop`（默认 30 秒优雅停机窗口），确保完成 SQLite WAL checkpoint。大批量写入（批量实体/关系 Upsert、大批量图片上传/删除、文档解析/VLM/重建索引任务完成）后后端也会自动执行 WAL checkpoint。
+- **反向代理与 90 秒读超时配置**：若前置 Nginx 反向代理，建议参考 [`docker/nginx.conf.example`](./docker/nginx.conf.example) 配置 `client_max_body_size 256m`、`proxy_read_timeout 90s`、`proxy_send_timeout 90s` 并为 `/mcp` 关闭 `proxy_buffering`，避免大批量上传或同步模型探活提前 504 超时。
+- **站内图文引用协议（`gamelore://`）**：Markdown 文档与切片支持使用 `![说明](gamelore://asset/<uuid>)`、`[实体](gamelore://entity/<uuid>)` 与 `[文档](gamelore://document/<uuid>)` 引用同游戏内资产，解析入库时自动关联实体，并在检索与 MCP 返回中携带可解析的引用标识。
+
+### 5. 代码检查、测试与 MCP 端到端自检
 
 ```bash
 make lint        # ruff + eslint
@@ -146,7 +170,12 @@ GameLoreHub 通过官方 Python `mcp` SDK（`FastMCP`）在 `/mcp` 挂载 **无�
 ```text
 gameLoreHub/
 ├── AGENTS.md                   # AI 协作总入口
-├── Makefile                    # 常用安装、开发、构建、单进程启动与验收入口
+├── Dockerfile                  # 多阶段单容器生产镜像构建文件
+├── docker-compose.yml          # 单容器编排与 ./data 持久化挂载配置
+├── docker/
+│   ├── entrypoint.sh           # 容器启动权限自动对齐与非 root 降权入口
+│   └── nginx.conf.example      # 反向代理参考配置（90s 读超时、256MB 上传与 /mcp 流式透传）
+├── Makefile                    # 常用安装、开发、构建、单进程与 Docker 启停入口
 ├── .env.example                # 运行时环境变量示例
 ├── scripts/
 │   ├── dev.py                  # 单命令前后端热更新联调启动脚本

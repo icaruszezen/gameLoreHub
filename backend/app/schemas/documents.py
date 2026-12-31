@@ -8,9 +8,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.schemas.assets import VectorSyncResponse
 from app.schemas.entities import UUID_LOWER_RE
+from app.schemas.folders import FolderTreeNodeResponse, normalize_folder_path
 from app.schemas.games import DeleteResultResponse, IndexStatus
 from app.schemas.jobs import JobResponse
-from app.services.chunking import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
+from app.services.chunking import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_CHUNK_SIZE,
+)
 from app.services.document_parser import DocumentFormat, JsonFieldMapping
 
 DocumentCategory = Literal[
@@ -23,7 +28,7 @@ DocumentCategory = Literal[
 ]
 DocumentStatus = Literal["pending", "indexing", "ready", "error"]
 ChunkEmbeddingStatus = Literal["pending", "ready", "error"]
-DocumentUploadItemStatus = Literal["queued", "failed"]
+DocumentUploadItemStatus = Literal["queued", "duplicate", "failed"]
 
 DOCUMENT_CATEGORIES: tuple[DocumentCategory, ...] = (
     "worldview",
@@ -90,12 +95,14 @@ class JsonMappingInput(BaseModel):
         )
 
 
-class DocumentUpdateRequest(BaseModel):
-    """Request body for PATCH /api/v1/games/{gameId}/documents/{docId}."""
+class DocumentUploadManifestItem(BaseModel):
+    """Optional per-file metadata override entry in POST /documents/upload manifest."""
 
     model_config = ConfigDict(extra="forbid")
 
+    filename: str | None = Field(default=None, max_length=255)
     title: str | None = Field(default=None, min_length=1, max_length=255)
+    folderPath: str | None = Field(default=None, max_length=300)
     category: DocumentCategory | None = None
 
     @field_validator("title")
@@ -108,9 +115,43 @@ class DocumentUpdateRequest(BaseModel):
             raise ValueError("文档标题不能为空")
         return cleaned
 
+    @field_validator("folderPath")
+    @classmethod
+    def _clean_folder_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_folder_path(value)
+
+
+class DocumentUpdateRequest(BaseModel):
+    """Request body for PATCH /api/v1/games/{gameId}/documents/{docId}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    category: DocumentCategory | None = None
+    folderPath: str | None = Field(default=None, max_length=300)
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("文档标题不能为空")
+        return cleaned
+
+    @field_validator("folderPath")
+    @classmethod
+    def _clean_folder_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_folder_path(value)
+
     @model_validator(mode="after")
     def _reject_null_for_non_nullable_fields(self) -> DocumentUpdateRequest:
-        for field_name in ("title", "category"):
+        for field_name in ("title", "category", "folderPath"):
             if field_name in self.model_fields_set and getattr(self, field_name) is None:
                 raise ValueError(f"字段 {field_name} 不允许为 null")
         return self
@@ -125,6 +166,9 @@ class DocumentItemResponse(BaseModel):
     sourceFilename: str
     sourceFormat: DocumentFormat
     rawPath: str
+    folderPath: str = ""
+    contentSha256: str = ""
+    refUri: str = ""
     fileSize: int = 0
     chunkCount: int = 0
     manualEditedCount: int = 0
@@ -151,8 +195,16 @@ class DocumentListResponse(BaseModel):
     items: list[DocumentItemResponse]
     total: int
     totalAll: int
+    page: int = 1
+    pageSize: int = 50
     categoryCounts: dict[DocumentCategory, int]
     statusCounts: dict[DocumentStatus, int]
+    folderCounts: dict[str, int] = Field(default_factory=dict)
+    folders: list[FolderTreeNodeResponse] = Field(default_factory=list)
+    searchScope: list[str] = Field(
+        default_factory=lambda: ["title", "sourceFilename", "folderPath"]
+    )
+    searchHint: str | None = None
     indexedChunkCount: int = 0
     totalChunkCount: int = 0
     pendingChunkCount: int = 0
@@ -171,6 +223,7 @@ class DocumentReparseRequest(BaseModel):
     overwriteManual: bool = False
     chunkSize: int = Field(default=DEFAULT_CHUNK_SIZE, ge=200, le=4000)
     chunkOverlap: int = Field(default=DEFAULT_CHUNK_OVERLAP, ge=0, le=2000)
+    minChunkSize: int = Field(default=DEFAULT_MIN_CHUNK_SIZE, ge=0, le=2000)
     jsonMapping: JsonMappingInput | None = None
 
 
@@ -184,10 +237,11 @@ class DocumentReparseResponse(BaseModel):
 
 
 class DocumentUploadItemResult(BaseModel):
-    """Per-file acceptance or validation-failure result from POST /documents/upload."""
+    """Per-file acceptance, deduplication, or validation failure from POST /documents/upload."""
 
     filename: str
     status: DocumentUploadItemStatus
+    duplicate: bool = False
     documentId: str | None = None
     sourceFormat: DocumentFormat | None = None
     message: str
@@ -201,6 +255,7 @@ class DocumentUploadResponse(BaseModel):
     items: list[DocumentUploadItemResult]
     totalCount: int
     queuedCount: int
+    duplicateCount: int = 0
     failedCount: int
     jobId: str | None = None
     job: JobResponse | None = None
@@ -217,6 +272,7 @@ class ChunkItemResponse(BaseModel):
     charCount: int
     tokenEstimate: int
     linkedEntityIds: list[str] = Field(default_factory=list)
+    referencedAssetIds: list[str] = Field(default_factory=list)
     isManualEdited: bool = False
     embeddingStatus: ChunkEmbeddingStatus
     updatedAt: str

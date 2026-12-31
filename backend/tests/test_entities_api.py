@@ -45,6 +45,9 @@ def test_entities_crud_filtering_aliases_extra_and_duplicate_names(tmp_path: Pat
         assert empty_res.json() == {
             "items": [],
             "total": 0,
+            "totalAll": 0,
+            "page": 1,
+            "pageSize": 50,
             "typeCounts": {
                 "character": 0,
                 "scene": 0,
@@ -54,6 +57,8 @@ def test_entities_crud_filtering_aliases_extra_and_duplicate_names(tmp_path: Pat
             },
             "factions": [],
             "factionSuggestions": [],
+            "folderCounts": {},
+            "folders": [],
         }
 
         # Create a faction, two characters (duplicate name allowed), scene, prop, and concept.

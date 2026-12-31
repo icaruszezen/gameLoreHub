@@ -14,7 +14,15 @@ export type DocumentCategory =
 export type DocumentFormat = 'md' | 'txt' | 'pdf' | 'docx' | 'json'
 export type DocumentStatus = 'pending' | 'indexing' | 'ready' | 'error'
 export type ChunkEmbeddingStatus = 'pending' | 'ready' | 'error'
-export type DocumentUploadItemStatus = 'queued' | 'failed'
+export type DocumentUploadItemStatus = 'queued' | 'duplicate' | 'failed'
+
+export interface FolderTreeNode {
+  name: string
+  path: string
+  count: number
+  directCount: number
+  children: FolderTreeNode[]
+}
 
 export const DOCUMENT_CATEGORY_LIST: readonly DocumentCategory[] = [
   'worldview',
@@ -60,6 +68,8 @@ export const ACCEPTED_DOCUMENT_EXTENSIONS =
 
 export const DEFAULT_CHUNK_SIZE = 600
 export const DEFAULT_CHUNK_OVERLAP = 80
+export const DEFAULT_MIN_CHUNK_SIZE = 120
+export const MAX_UPLOAD_DOCUMENTS_PER_BATCH = 100
 
 export interface JsonMappingPayload {
   itemsPath?: string
@@ -73,15 +83,18 @@ export interface DocumentItem {
   id: string
   title: string
   category: DocumentCategory
+  folderPath: string
   sourceFilename: string
   sourceFormat: DocumentFormat
   rawPath: string
   fileSize: number
+  contentSha256: string | null
   chunkCount: number
   manualEditedCount: number
   status: DocumentStatus
   errorMessage: string | null
   rawUrl: string
+  refUri: string
   createdAt: string
   updatedAt: string
 }
@@ -98,8 +111,14 @@ export interface DocumentListResponse {
   items: DocumentItem[]
   total: number
   totalAll: number
+  page: number
+  pageSize: number
   categoryCounts: Record<DocumentCategory, number>
   statusCounts: Record<DocumentStatus, number>
+  folderCounts: Record<string, number>
+  folders: FolderTreeNode[]
+  searchScope: string[]
+  searchHint: string | null
   indexedChunkCount: number
   totalChunkCount: number
   pendingChunkCount: number
@@ -114,6 +133,7 @@ export interface DocumentReparsePayload {
   overwriteManual?: boolean
   chunkSize?: number
   chunkOverlap?: number
+  minChunkSize?: number
   jsonMapping?: JsonMappingPayload | null
 }
 
@@ -150,6 +170,7 @@ export interface ChunkDeleteResponse extends DeleteResultResponse {
 export interface DocumentUploadItemResult {
   filename: string
   status: DocumentUploadItemStatus
+  duplicate: boolean
   documentId: string | null
   sourceFormat: DocumentFormat | null
   message: string
@@ -161,6 +182,7 @@ export interface DocumentUploadResponse {
   items: DocumentUploadItemResult[]
   totalCount: number
   queuedCount: number
+  duplicateCount: number
   failedCount: number
   jobId: string | null
   job: JobItem | null
@@ -175,6 +197,7 @@ export interface ChunkItem {
   charCount: number
   tokenEstimate: number
   linkedEntityIds: string[]
+  referencedAssetIds: string[]
   isManualEdited: boolean
   embeddingStatus: ChunkEmbeddingStatus
   updatedAt: string
@@ -194,20 +217,28 @@ export interface ChunkListResponse {
 export interface DocumentListQuery {
   category?: DocumentCategory | null
   status?: DocumentStatus | null
+  folderPath?: string | null
+  recursive?: boolean
   q?: string | null
+  page?: number
+  pageSize?: number
 }
 
 export interface DocumentUploadOptions {
   files: File[]
   category: DocumentCategory
+  folderPath?: string
+  extractFolderFromPath?: boolean
   jsonMapping?: JsonMappingPayload | null
   chunkSize?: number
   chunkOverlap?: number
+  minChunkSize?: number
 }
 
 export interface DocumentUpdatePayload {
   title?: string
   category?: DocumentCategory
+  folderPath?: string
 }
 
 export interface ChunkListQuery {
@@ -225,7 +256,15 @@ export function listDocuments(
   const params = new URLSearchParams()
   if (query?.category) params.set('category', query.category)
   if (query?.status) params.set('status', query.status)
+  if (query?.folderPath !== undefined && query.folderPath !== null) {
+    params.set('folderPath', query.folderPath)
+  }
+  if (query?.recursive !== undefined) {
+    params.set('recursive', String(query.recursive))
+  }
   if (query?.q && query.q.trim().length > 0) params.set('q', query.q.trim())
+  if (query?.page && query.page > 1) params.set('page', String(query.page))
+  if (query?.pageSize) params.set('pageSize', String(query.pageSize))
   const suffix = params.toString() ? `?${params.toString()}` : ''
   return apiRequest<DocumentListResponse>(
     `/api/v1/games/${encodeURIComponent(gameId)}/documents${suffix}`,
@@ -253,6 +292,12 @@ export function uploadDocuments(
     formData.append('files', file)
   }
   formData.append('category', options.category)
+  if (options.folderPath !== undefined && options.folderPath.trim().length > 0) {
+    formData.append('folderPath', options.folderPath.trim())
+  }
+  if (options.extractFolderFromPath) {
+    formData.append('extractFolderFromPath', 'true')
+  }
   if (options.jsonMapping) {
     const cleaned: JsonMappingPayload = {}
     if (options.jsonMapping.itemsPath?.trim()) {
@@ -281,6 +326,9 @@ export function uploadDocuments(
   }
   if (options.chunkOverlap !== undefined) {
     formData.append('chunkOverlap', String(options.chunkOverlap))
+  }
+  if (options.minChunkSize !== undefined) {
+    formData.append('minChunkSize', String(options.minChunkSize))
   }
   return apiRequest<DocumentUploadResponse>(
     `/api/v1/games/${encodeURIComponent(gameId)}/documents/upload`,

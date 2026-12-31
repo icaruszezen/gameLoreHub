@@ -38,6 +38,7 @@ import {
   type SearchMeta,
 } from '../api/search'
 import { EntityAvatarThumb } from './EntityCover'
+import { LoreContentRenderer } from './LoreContentRenderer'
 import { renderHighlightedText } from '../utils/highlightText'
 
 const { Text } = Typography
@@ -50,6 +51,7 @@ const ENTITY_RELATIONS_PREVIEW_LIMIT = 4
 /* ========================================================================== */
 
 interface LoreHitsColumnProps {
+  gameId: string
   hits: LoreSearchHit[]
   meta: SearchMeta | null
   loading: boolean
@@ -60,9 +62,11 @@ interface LoreHitsColumnProps {
   onEditChunk: (hit: LoreSearchHit) => void
   onLocateChunk: (hit: LoreSearchHit) => void
   onOpenEntity: (entityId: string) => void
+  onOpenAsset?: (assetId: string) => void
 }
 
 export function LoreHitsColumn({
+  gameId,
   hits,
   meta,
   loading,
@@ -73,6 +77,7 @@ export function LoreHitsColumn({
   onEditChunk,
   onLocateChunk,
   onOpenEntity,
+  onOpenAsset,
 }: LoreHitsColumnProps) {
   const [expandedChunkIds, setExpandedChunkIds] = useState<Record<string, boolean>>({})
 
@@ -200,7 +205,14 @@ export function LoreHitsColumn({
                   ) : null}
 
                   <div className="glh-sp-lore-body">
-                    {renderHighlightedText(displayContent, hit.matchedTerms)}
+                    <LoreContentRenderer
+                      gameId={gameId}
+                      content={displayContent}
+                      matchedTerms={hit.matchedTerms}
+                      entityNameMap={entityNameMap}
+                      onOpenEntity={onOpenEntity}
+                      onOpenAsset={onOpenAsset}
+                    />
                   </div>
 
                   {isLong ? (

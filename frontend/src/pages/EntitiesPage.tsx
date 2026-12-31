@@ -8,6 +8,7 @@ import {
   Col,
   Empty,
   Input,
+  Pagination,
   Row,
   Segmented,
   Select,
@@ -16,10 +17,12 @@ import {
   Table,
   Tag,
   Tooltip,
+  TreeSelect,
   Typography,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
 import {
+  Folder,
   GitBranch,
   Image as ImageIcon,
   LayoutGrid,
@@ -31,6 +34,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { ApiError } from '../api/client'
+import type { FolderTreeNode } from '../api/documents'
 import {
   deleteEntity,
   ENTITY_TYPE_CONFIG,
@@ -84,6 +88,22 @@ function formatShortDate(iso: string): string {
   })
 }
 
+interface FolderTreeSelectNode {
+  title: string
+  value: string
+  key: string
+  children?: FolderTreeSelectNode[]
+}
+
+function toFolderTreeSelectData(nodes: FolderTreeNode[]): FolderTreeSelectNode[] {
+  return nodes.map((node) => ({
+    title: `${node.name} (${node.count})`,
+    value: node.path,
+    key: node.path,
+    children: node.children.length > 0 ? toFolderTreeSelectData(node.children) : undefined,
+  }))
+}
+
 export function EntitiesPage() {
   const { gameId } = useParams<{ gameId: string }>()
   const navigate = useNavigate()
@@ -107,6 +127,9 @@ export function EntitiesPage() {
   const [searchInput, setSearchInput] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [selectedFaction, setSelectedFaction] = useState<string | null>(null)
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(24)
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false)
   const [prefetchedDetail, setPrefetchedDetail] = useState<EntityDetail | null>(null)
   const [navHistory, setNavHistory] = useState<string[]>([])
@@ -119,6 +142,8 @@ export function EntitiesPage() {
     setSearchInput('')
     setDebouncedQuery('')
     setSelectedFaction(null)
+    setSelectedFolder(null)
+    setPage(1)
     setCreateDrawerOpen(false)
     setPrefetchedDetail(null)
     setNavHistory([])
@@ -129,13 +154,16 @@ export function EntitiesPage() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchInput.trim())
+      setPage(1)
     }, 200)
     return () => window.clearTimeout(timer)
   }, [searchInput])
 
   // Remote data state.
   const [items, setItems] = useState<EntityListItem[]>([])
+  const [total, setTotal] = useState(0)
   const [allEntities, setAllEntities] = useState<EntityListItem[]>([])
+  const [folders, setFolders] = useState<FolderTreeNode[]>([])
   const [typeCounts, setTypeCounts] =
     useState<Record<EntityType, number>>(EMPTY_TYPE_COUNTS)
   const [factions, setFactions] = useState<string[]>([])
@@ -144,7 +172,10 @@ export function EntitiesPage() {
   const [error, setError] = useState<ApiError | null>(null)
 
   const hasActiveFilter =
-    activeType !== 'all' || debouncedQuery.length > 0 || selectedFaction !== null
+    activeType !== 'all' ||
+    debouncedQuery.length > 0 ||
+    selectedFaction !== null ||
+    selectedFolder !== null
 
   useEffect(() => {
     if (!gameId || !game) {
@@ -159,19 +190,31 @@ export function EntitiesPage() {
         type: activeType === 'all' ? null : activeType,
         q: debouncedQuery || null,
         faction: selectedFaction,
+        folderPath: selectedFolder,
+        recursive: true,
+        page,
+        pageSize,
       },
       controller.signal,
     )
 
-    const directoryPromise = hasActiveFilter
-      ? listEntities(gameId, undefined, controller.signal)
-      : filteredPromise
+    const directoryPromise = listEntities(
+      gameId,
+      { pageSize: 500 },
+      controller.signal,
+    )
 
     Promise.all([filteredPromise, directoryPromise])
       .then(([filteredRes, fullRes]) => {
         if (!active) return
+        if (filteredRes.items.length === 0 && filteredRes.total > 0 && page > 1) {
+          setPage(Math.max(1, Math.ceil(filteredRes.total / pageSize)))
+          return
+        }
         setItems(filteredRes.items)
+        setTotal(filteredRes.total)
         setAllEntities(fullRes.items)
+        setFolders(filteredRes.folders)
         setTypeCounts(filteredRes.typeCounts)
         setFactions(filteredRes.factions)
         setFactionSuggestions(filteredRes.factionSuggestions)
@@ -198,7 +241,17 @@ export function EntitiesPage() {
       active = false
       controller.abort()
     }
-  }, [activeType, debouncedQuery, game, gameId, hasActiveFilter, reloadNonce, selectedFaction])
+  }, [
+    activeType,
+    debouncedQuery,
+    game,
+    gameId,
+    page,
+    pageSize,
+    reloadNonce,
+    selectedFaction,
+    selectedFolder,
+  ])
 
   const triggerReload = useCallback(() => {
     setLoading(true)
@@ -221,6 +274,7 @@ export function EntitiesPage() {
 
   const handleTypeFilterChange = (nextType: EntityFilterType) => {
     setLoading(true)
+    setPage(1)
     updateUrlParams(
       (next) => {
         if (nextType === 'all') {
@@ -555,6 +609,8 @@ export function EntitiesPage() {
     setSearchInput('')
     setDebouncedQuery('')
     setSelectedFaction(null)
+    setSelectedFolder(null)
+    setPage(1)
     if (activeType !== 'all') {
       handleTypeFilterChange('all')
     }
@@ -613,6 +669,30 @@ export function EntitiesPage() {
         </div>
 
         <div className="glh-entities-filter-controls">
+          {folders.length > 0 || selectedFolder !== null ? (
+            <TreeSelect
+              aria-label="按目录层级筛选"
+              placeholder="按目录筛选"
+              allowClear
+              treeDefaultExpandAll
+              style={{ width: 176 }}
+              value={selectedFolder ?? undefined}
+              treeData={toFolderTreeSelectData(folders)}
+              prefix={
+                <Folder
+                  size={13.5}
+                  strokeWidth={1.75}
+                  style={{ color: 'var(--glh-text-tertiary)' }}
+                />
+              }
+              onChange={(val) => {
+                setLoading(true)
+                setSelectedFolder((val as string | undefined) ?? null)
+                setPage(1)
+              }}
+            />
+          ) : null}
+
           <Select
             aria-label="按所属势力筛选"
             placeholder="按势力筛选"
@@ -624,6 +704,7 @@ export function EntitiesPage() {
             onChange={(val) => {
               setLoading(true)
               setSelectedFaction(val ?? null)
+              setPage(1)
             }}
           />
 
@@ -711,8 +792,9 @@ export function EntitiesPage() {
           </Empty>
         </Card>
       ) : viewMode === 'gallery' ? (
-        <Row gutter={[20, 20]}>
-          {items.map((entity) => {
+        <>
+          <Row gutter={[20, 20]}>
+            {items.map((entity) => {
             const snippet =
               entity.summary ||
               entity.visualAnchor ||
@@ -775,6 +857,16 @@ export function EntitiesPage() {
                       </Text>
                     ) : null}
 
+                    {entity.folderPath ? (
+                      <Text
+                        type="secondary"
+                        ellipsis
+                        style={{ fontSize: 11.5, marginTop: 2 }}
+                      >
+                        目录：{entity.folderPath}
+                      </Text>
+                    ) : null}
+
                     <div
                       className="glh-game-summary"
                       style={{
@@ -831,7 +923,28 @@ export function EntitiesPage() {
               </Col>
             )
           })}
-        </Row>
+          </Row>
+
+          {total > pageSize || page > 1 ? (
+            <div className="glh-pagination-wrap">
+              <Pagination
+                current={page}
+                pageSize={pageSize}
+                total={total}
+                showSizeChanger
+                pageSizeOptions={[24, 48, 96]}
+                showTotal={(count) => `共 ${count} 个实体`}
+                onChange={(nextPage, nextSize) => {
+                  setLoading(true)
+                  setPage(nextPage)
+                  if (nextSize !== pageSize) {
+                    setPageSize(nextSize)
+                  }
+                }}
+              />
+            </div>
+          ) : null}
+        </>
       ) : (
         <Card className="glh-card" styles={{ body: { padding: 0 } }}>
           <Table<EntityListItem>
@@ -840,10 +953,20 @@ export function EntitiesPage() {
             dataSource={items}
             loading={loading}
             pagination={{
-              pageSize: 20,
+              current: page,
+              pageSize,
+              total,
               showSizeChanger: true,
+              pageSizeOptions: [24, 48, 96],
               hideOnSinglePage: true,
-              showTotal: (total) => `共 ${total} 条`,
+              showTotal: (count) => `共 ${count} 条`,
+              onChange: (nextPage, nextSize) => {
+                setLoading(true)
+                setPage(nextPage)
+                if (nextSize !== pageSize) {
+                  setPageSize(nextSize)
+                }
+              },
             }}
             onRow={(record) => ({
               onClick: () => openEditDrawer(record.id),

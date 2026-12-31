@@ -18,11 +18,14 @@ from app.db.knowledge_schema import (
     KnowledgeStats,
     ensure_vector_tables_sync,
     init_knowledge_schema_sync,
+    migrate_knowledge_schema_sync,
     read_knowledge_stats_sync,
     recreate_vector_tables_sync,
     set_meta_sync,
 )
 from app.db.sqlite_utils import (
+    WalCheckpointMode,
+    checkpoint_wal_sync,
     close_sqlite_connection,
     open_sqlite_connection,
     run_in_transaction,
@@ -39,6 +42,9 @@ GAME_ID_RE = re.compile(
 
 GameSubdir = Literal["assets", "thumbs", "rawDocs"]
 CancelHook = Callable[[], Awaitable[None] | None]
+
+WAL_AUTO_CHECKPOINT_BYTES = 8 * 1024 * 1024
+WAL_AUTO_CHECKPOINT_WRITES = 64
 
 
 def validate_game_id(game_id: str) -> str:
@@ -83,6 +89,8 @@ class GameContext:
         self._all_reads_done = asyncio.Event()
         self._all_reads_done.set()
         self._closed = False
+        self._migrated = False
+        self._writes_since_checkpoint = 0
         self._cancel_hooks: list[CancelHook] = []
 
     @property
@@ -176,7 +184,85 @@ class GameContext:
                     code="GAME_STORAGE_NOT_FOUND",
                     details={"gameId": self.game_id},
                 )
-            return await asyncio.to_thread(self._execute_write_sync, fn)
+            # Shield the worker-thread SQLite transaction so cancelling the caller coroutine
+            # never releases _write_lock while a transaction is still running on a thread.
+            work = asyncio.ensure_future(asyncio.to_thread(self._execute_write_sync, fn))
+            try:
+                result = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                try:
+                    await work
+                except Exception:
+                    pass
+                raise
+            self._writes_since_checkpoint += 1
+            if self._should_auto_checkpoint():
+                self._writes_since_checkpoint = 0
+                mode: WalCheckpointMode = "TRUNCATE" if self._active_reads == 0 else "PASSIVE"
+                await asyncio.to_thread(self._checkpoint_wal_on_write_conn_sync, mode)
+            return result
+
+    def _should_auto_checkpoint(self) -> bool:
+        if self._writes_since_checkpoint >= WAL_AUTO_CHECKPOINT_WRITES:
+            return True
+        wal_path = Path(f"{self.paths.db_path}-wal")
+        try:
+            if wal_path.is_file() and wal_path.stat().st_size >= WAL_AUTO_CHECKPOINT_BYTES:
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _checkpoint_wal_on_write_conn_sync(
+        self,
+        mode: WalCheckpointMode,
+    ) -> tuple[int, int, int]:
+        if self._write_conn is None:
+            return 0, 0, 0
+        try:
+            return checkpoint_wal_sync(self._write_conn, mode=mode)
+        except sqlite3.Error as exc:
+            logger.debug(
+                "Ignoring WAL checkpoint(%s) error for game %s: %s",
+                mode,
+                self.game_id,
+                exc,
+            )
+            return 1, 0, 0
+
+    async def checkpoint_wal(self, *, mode: WalCheckpointMode = "TRUNCATE") -> tuple[int, int, int]:
+        """Flush WAL frames back into knowledge.db after bulk writes without blocking readers."""
+        async with self._write_lock:
+            if self._closed or not self.paths.db_path.is_file():
+                return 0, 0, 0
+            if self._write_conn is None:
+                self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
+            effective_mode: WalCheckpointMode = (
+                "PASSIVE" if mode == "TRUNCATE" and self._active_reads > 0 else mode
+            )
+            self._writes_since_checkpoint = 0
+            return await asyncio.to_thread(
+                self._checkpoint_wal_on_write_conn_sync,
+                effective_mode,
+            )
+
+    async def ensure_migrated(self) -> None:
+        """Ensure an existing knowledge.db has been upgraded to the current schema version."""
+        if self._migrated:
+            return
+        async with self._write_lock:
+            if self._migrated or self._closed or not self.paths.db_path.is_file():
+                return
+
+            def _migrate_sync() -> bool:
+                if self._write_conn is None:
+                    self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
+                return run_in_transaction(self._write_conn, migrate_knowledge_schema_sync)
+
+            upgraded = await asyncio.to_thread(_migrate_sync)
+            self._migrated = True
+            if upgraded:
+                logger.info("Upgraded knowledge.db schema for game %s", self.game_id)
 
     def _execute_write_sync(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         if self._write_conn is None:
@@ -204,6 +290,7 @@ class GameContext:
                 embedding_model,
                 embedding_dim,
             )
+            self._migrated = True
 
     def _init_schema_sync(
         self,
@@ -418,18 +505,19 @@ class GameContextManager:
                         code="GAME_STORAGE_NOT_FOUND",
                         details={"gameId": game_id},
                     )
-                return existing
+                ctx = existing
+            else:
+                if not paths.game_dir.is_dir() or not paths.db_path.is_file():
+                    raise NotFoundError(
+                        "该游戏项目的独立存储目录或知识库文件不存在",
+                        code="GAME_STORAGE_NOT_FOUND",
+                        details={"gameId": game_id},
+                    )
+                ctx = GameContext(game_id, paths)
+                self._contexts[game_id] = ctx
 
-            if not paths.game_dir.is_dir() or not paths.db_path.is_file():
-                raise NotFoundError(
-                    "该游戏项目的独立存储目录或知识库文件不存在",
-                    code="GAME_STORAGE_NOT_FOUND",
-                    details={"gameId": game_id},
-                )
-
-            ctx = GameContext(game_id, paths)
-            self._contexts[game_id] = ctx
-            return ctx
+        await ctx.ensure_migrated()
+        return ctx
 
     async def close_context(self, game_id: str) -> None:
         """Release cached handles for a single game without deleting files."""

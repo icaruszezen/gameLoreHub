@@ -35,6 +35,7 @@ from app.services.model_client import (
     ModelClientService,
     ModelNotConfiguredError,
 )
+from app.services.reference_protocol import build_ref_uri
 from app.services.settings_service import SettingsService
 
 logger = logging.getLogger("gamelorehub.asset_vector_service")
@@ -641,7 +642,8 @@ class AssetVectorService:
                 SELECT
                     id, original_name, storage_name, thumb_name, mime_type,
                     file_size, width, height, sha256, tags_json,
-                    vlm_caption, vlm_status, vlm_error, created_at, updated_at
+                    vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                    created_at, updated_at
                 FROM assets
                 WHERE id IN ({placeholders})
                 """,
@@ -694,10 +696,12 @@ class AssetVectorService:
                     sha256=str(row["sha256"]),
                     tags=tags,
                     vlmCaption=str(row["vlm_caption"]),
+                    vlmCaptionSource=row["vlm_caption_source"],
                     vlmStatus=row["vlm_status"],
                     vlmError=row["vlm_error"],
                     thumbUrl=f"/api/v1/games/{safe_game_id}/assets/{aid}/thumb",
                     fileUrl=f"/api/v1/games/{safe_game_id}/assets/{aid}/file",
+                    refUri=build_ref_uri("asset", aid),
                     isGameCover=(game_record.cover_asset_id == aid),
                     coverEntityIds=cover_map.get(aid, []),
                     entities=row_bindings,

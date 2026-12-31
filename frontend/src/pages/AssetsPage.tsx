@@ -229,7 +229,7 @@ export function AssetsPage() {
     const controller = new AbortController()
     let active = true
 
-    listEntities(gameId, undefined, controller.signal)
+    listEntities(gameId, { pageSize: 500 }, controller.signal)
       .then((res) => {
         if (!active) return
         setEntities(res.items)
@@ -563,11 +563,11 @@ export function AssetsPage() {
     [isSemanticResultView, items, semanticHits],
   )
 
-  const scoreByAssetId = useMemo(() => {
-    const map = new Map<string, number>()
+  const hitByAssetId = useMemo(() => {
+    const map = new Map<string, AssetSearchHit>()
     if (isSemanticResultView) {
       for (const hit of semanticHits) {
-        map.set(hit.asset.id, hit.score)
+        map.set(hit.asset.id, hit)
       }
     }
     return map
@@ -648,6 +648,7 @@ export function AssetsPage() {
   const selectedVlmBreakdown = useMemo(() => {
     const visibleMap = new Map(displayedItems.map((item) => [item.id, item]))
     let doneCount = 0
+    let protectedCount = 0
     let pendingOrFailedCount = 0
     let inProgressCount = 0
     let unknownCount = 0
@@ -655,21 +656,33 @@ export function AssetsPage() {
       const item = visibleMap.get(id)
       if (!item) {
         unknownCount += 1
-      } else if (item.vlmStatus === 'done') {
-        doneCount += 1
-      } else if (item.vlmStatus === 'queued' || item.vlmStatus === 'running') {
-        inProgressCount += 1
       } else {
-        pendingOrFailedCount += 1
+        const isProtected =
+          (item.vlmCaptionSource === 'manual' || item.vlmCaptionSource === 'imported') &&
+          item.vlmCaption.trim().length > 0
+        if (isProtected) {
+          protectedCount += 1
+        }
+        if (item.vlmStatus === 'done') {
+          doneCount += 1
+        } else if (item.vlmStatus === 'queued' || item.vlmStatus === 'running') {
+          inProgressCount += 1
+        } else {
+          pendingOrFailedCount += 1
+        }
       }
     }
-    return { doneCount, pendingOrFailedCount, inProgressCount, unknownCount }
+    return { doneCount, protectedCount, pendingOrFailedCount, inProgressCount, unknownCount }
   }, [displayedItems, selectedIds])
 
   const handleBatchVlmClick = async () => {
     if (!gameId || selectedIds.length === 0) return
-    // If any selected item is already done (or off-page), let user choose overwrite option.
-    if (selectedVlmBreakdown.doneCount > 0 || selectedVlmBreakdown.unknownCount > 0) {
+    // If any selected item is already done, protected, or off-page, let user choose overwrite options.
+    if (
+      selectedVlmBreakdown.doneCount > 0 ||
+      selectedVlmBreakdown.protectedCount > 0 ||
+      selectedVlmBreakdown.unknownCount > 0
+    ) {
       setBatchVlmOpen(true)
       return
     }
@@ -1164,11 +1177,21 @@ export function AssetsPage() {
         <div className="glh-semantic-result-bar">
           <Space size={8} wrap>
             <Text strong style={{ fontSize: 13 }}>
-              语义检索「{semanticQuery}」
+              {semanticMeta?.assetsDegradedToLexical
+                ? `文本降级检索「${semanticQuery}」`
+                : `语义检索「${semanticQuery}」`}
             </Text>
+            {semanticMeta?.assetsDegradedToLexical ? (
+              <Tag color="warning" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                仅文本降级
+              </Tag>
+            ) : null}
             <Text type="secondary" style={{ fontSize: 12.5 }}>
-              命中 {semanticHits.length} 张素材（按语义相似度排序
-              {semanticMeta?.embeddingDim ? ` · ${semanticMeta.embeddingDim} 维向量` : ''}）
+              命中 {semanticHits.length} 张素材（
+              {semanticMeta?.assetsDegradedToLexical
+                ? '按描述/标签/实体文本匹配排序'
+                : `按语义相似度排序${semanticMeta?.embeddingDim ? ` · ${semanticMeta.embeddingDim} 维向量` : ''}`}
+              ）
             </Text>
           </Space>
           <Button
@@ -1188,10 +1211,27 @@ export function AssetsPage() {
 
       {isSemanticResultView && semanticMeta?.warning ? (
         <Alert
-          type="info"
+          type={semanticMeta.assetsDegradedToLexical ? 'warning' : 'info'}
           showIcon
           style={{ marginBottom: 16 }}
           title={semanticMeta.warning}
+          action={
+            semanticMeta.assetsDegradedToLexical ? (
+              semanticMeta.warning.includes('尚未配置 Embedding') ? (
+                <Button size="small" onClick={() => navigate('/settings')}>
+                  前往模型设置
+                </Button>
+              ) : (
+                <Button
+                  size="small"
+                  loading={reindexing}
+                  onClick={() => void handleTriggerReindex()}
+                >
+                  重建向量索引
+                </Button>
+              )
+            ) : undefined
+          }
         />
       ) : null}
 
@@ -1356,7 +1396,9 @@ export function AssetsPage() {
               const extraBindingsCount = asset.entities.length - visibleBindings.length
               const visibleTags = asset.tags.slice(0, 3)
               const extraTagsCount = asset.tags.length - visibleTags.length
-              const matchScore = scoreByAssetId.get(asset.id)
+              const matchedHit = hitByAssetId.get(asset.id)
+              const matchScore = matchedHit?.score
+              const matchIsLexical = matchedHit?.matchMode === 'lexical'
 
               return (
                 <Col key={asset.id} xs={24} sm={12} md={8} lg={6}>
@@ -1435,7 +1477,7 @@ export function AssetsPage() {
                         >
                           {matchScore !== undefined ? (
                             <span className="glh-asset-stamp glh-asset-stamp--score">
-                              匹配度 {Math.round(matchScore * 100)}%
+                              {matchIsLexical ? '文本' : '匹配度'} {Math.round(matchScore * 100)}%
                             </span>
                           ) : null}
                           {asset.vlmStatus === 'queued' ? (
@@ -1638,6 +1680,7 @@ export function AssetsPage() {
         open={batchVlmOpen}
         assetIds={selectedIds}
         doneCount={selectedVlmBreakdown.doneCount}
+        protectedCount={selectedVlmBreakdown.protectedCount}
         pendingOrFailedCount={selectedVlmBreakdown.pendingOrFailedCount}
         inProgressCount={selectedVlmBreakdown.inProgressCount}
         unknownCount={selectedVlmBreakdown.unknownCount}

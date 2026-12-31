@@ -15,33 +15,37 @@
 - `GET /api/v1/games/{gameId}`、`PATCH /api/v1/games/{gameId}`、`DELETE /api/v1/games/{gameId}`
 
 ### 实体与关系网
-- `GET /api/v1/games/{gameId}/entities`（支持 `type`、`q`、`faction` 筛选，返回封面缩略图与绑定素材计数）
+- `GET /api/v1/games/{gameId}/entities`（支持 `type`、`q`、`faction`、`folderPath`、`recursive`、`page`、`pageSize` 筛选分页，返回目录树 `folders`/`folderCounts`、封面缩略图、`refUri` 与绑定素材计数）
 - `POST /api/v1/games/{gameId}/entities`
+- `POST /api/v1/games/{gameId}/entities/batch-upsert`（单次最多 500 条实体批量幂等 Upsert，按 `id` 或 `(type, name)` 匹配，支持 `mergeAliases`/`mergeExtra`）
 - `GET /api/v1/games/{gameId}/entities/{entityId}`（返回完整设定 + 关系网 + 关联图片列表）
 - `PATCH /api/v1/games/{gameId}/entities/{entityId}`、`DELETE /api/v1/games/{gameId}/entities/{entityId}`
-- `POST /api/v1/games/{gameId}/relations`、`DELETE /api/v1/games/{gameId}/relations/{relationId}`
+- `GET /api/v1/games/{gameId}/relations`（支持 `entityId`、`sourceEntityId`、`targetEntityId`、`relationType`、`stage`、`q` 筛选与分页）
+- `POST /api/v1/games/{gameId}/relations`、`POST /api/v1/games/{gameId}/relations/batch-upsert`（支持按 UUID 或实体名称批量 Upsert，单次最多 500 条，可选 `skipInvalid`）、`DELETE /api/v1/games/{gameId}/relations/{relationId}`
 
 ### 文档与切片管理
-- `POST /api/v1/games/{gameId}/documents/upload`（支持多文件上传与可选 JSON 字段映射，触发后台解析切片任务并返回 `jobId`）
-- `GET /api/v1/games/{gameId}/documents`、`GET /api/v1/games/{gameId}/documents/{docId}`、`DELETE /api/v1/games/{gameId}/documents/{docId}`
-- `POST /api/v1/games/{gameId}/documents/{docId}/reparse`（支持 `overwriteManual: boolean`，默认 `false`）
+- `POST /api/v1/games/{gameId}/documents/upload`（支持多文件上传、`content_sha256` 去重、目录层级 `folderPath`/`extractFolderFromPath`、单文件 `manifest`、YAML Frontmatter 剥离、短小节自动合并参数 `minChunkSize` 与可选 JSON 字段映射，触发后台解析切片任务并返回 `jobId`）
+- `GET /api/v1/games/{gameId}/documents`（支持 `category`、`status`、`folderPath`、`recursive`、`q`、`page`、`pageSize`，返回目录树 `folders` 及 `searchScope`/`searchHint` 元数据检索范围提示）
+- `GET /api/v1/games/{gameId}/documents/{docId}`、`PATCH /api/v1/games/{gameId}/documents/{docId}`、`DELETE /api/v1/games/{gameId}/documents/{docId}`
+- `POST /api/v1/games/{gameId}/documents/{docId}/reparse`（支持 `overwriteManual: boolean`，默认 `false`，以及 `chunkSize`/`chunkOverlap`/`minChunkSize`）
 - `GET /api/v1/games/{gameId}/documents/{docId}/chunks`
 - `POST /api/v1/games/{gameId}/documents/{docId}/chunks`（手动新增切片）
-- `PATCH /api/v1/games/{gameId}/chunks/{chunkId}`、`DELETE /api/v1/games/{gameId}/chunks/{chunkId}`（单条增量更新 FTS5 与 `sqlite-vec`）
+- `PATCH /api/v1/games/{gameId}/chunks/{chunkId}`、`DELETE /api/v1/games/{gameId}/chunks/{chunkId}`（仅正文/标题变更时置 `is_manual_edited=1` 并增量同步 FTS5 与 `sqlite-vec`；仅改 `linkedEntityIds` 不误置手工标记）
 
 ### 图片素材库（DAM + VLM）
-- `POST /api/v1/games/{gameId}/assets/upload`（支持批量上传、SHA-256 去重、可选绑定 `entityId` + `assetRole`、可选 `autoVlm: boolean`）
+- `POST /api/v1/games/{gameId}/assets/upload`（支持批量上传与单批上限校验、SHA-256 去重、单文件 `manifest` 配置每张图的 `bindings`/`entityId`/`tags`/`vlmCaption`/`captionSource`/`setAsEntityCover`、可选全局绑定与 `autoVlm: boolean`）
 - `GET /api/v1/games/{gameId}/assets`（支持 `entityId`、`assetRole`、`vlmStatus`、`tag`、`q` 筛选分页）
-- `GET /api/v1/games/{gameId}/assets/{assetId}`、`PATCH /api/v1/games/{gameId}/assets/{assetId}`、`DELETE /api/v1/games/{gameId}/assets/{assetId}`
+- `GET /api/v1/games/{gameId}/assets/{assetId}`、`PATCH /api/v1/games/{gameId}/assets/{assetId}`（区分 `vlmCaptionSource`: `none | vlm | manual | imported`，手工编辑默认标记 `manual` 防覆写）、`DELETE /api/v1/games/{gameId}/assets/{assetId}`
 - `PUT /api/v1/games/{gameId}/assets/{assetId}/entities`（维护该图片的多对多实体绑定与用途标签）
 - `GET /api/v1/games/{gameId}/assets/{assetId}/file`（返回原始无损图片二进制流，供画廊与未来下游插件拉取）
 - `GET /api/v1/games/{gameId}/assets/{assetId}/thumb`（返回 WebP 缩略图）
-- `POST /api/v1/games/{gameId}/assets/vlm-batch`（触发批量异步 VLM 打标任务，返回 `jobId`）
+- `POST /api/v1/games/{gameId}/assets/vlm-batch`（触发批量异步 VLM 打标任务，默认保护 `manual`/`imported` 描述，支持 `force` 与 `overwriteManual`）
 
-### 统一检索与异步任务
+### 统一检索、站内引用与异步任务
 - `POST /api/v1/games/{gameId}/search`：
   - 请求：`{ query, mode: "all" | "lore" | "entities" | "assets", topK, category?, entityId?, assetRole?, useRerank? }`
-  - 响应：`{ lore: [...], entities: [...], assets: [...], meta: { usedRerank, embeddingMismatch } }`
+  - 响应：`{ lore: [...], entities: [...], assets: [...], meta: { usedRerank, embeddingMismatch, degradedToFts, assetsDegradedToLexical, warning } }`（未配置 Embedding 或未建向量时，`mode="all"` 与 `mode="assets"` 均显式降级为词法匹配返回 HTTP 200；维度不匹配时 `mode="assets"` 返回 HTTP 409 `EMBEDDING_DIM_MISMATCH`）
+- `POST /api/v1/games/{gameId}/references/resolve`：解析文本或 URI 列表中的 `gamelore://asset|entity|document/<uuid>` 站内图文引用（严格单游戏隔离）
 - `POST /api/v1/games/{gameId}/reindex`（模型或维度变更后一键重建向量索引，返回 `jobId`）
 - `GET /api/v1/games/{gameId}/jobs`、`GET /api/v1/games/{gameId}/jobs/{jobId}`
 

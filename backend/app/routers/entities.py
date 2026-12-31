@@ -7,13 +7,18 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, status
 
 from app.schemas.entities import (
+    EntityBatchUpsertRequest,
+    EntityBatchUpsertResponse,
     EntityCreateRequest,
     EntityDetailResponse,
     EntityListResponse,
     EntityRelationResponse,
     EntityType,
     EntityUpdateRequest,
+    RelationBatchUpsertRequest,
+    RelationBatchUpsertResponse,
     RelationCreateRequest,
+    RelationListResponse,
 )
 from app.schemas.games import DeleteResultResponse
 from app.services.entity_service import EntityService
@@ -28,7 +33,7 @@ def _get_entity_service(request: Request) -> EntityService:
 @router.get(
     "/entities",
     response_model=EntityListResponse,
-    summary="列出单游戏内的结构化实体（支持按类型、关键词、势力筛选）",
+    summary="分页列出单游戏内的结构化实体（支持按类型、关键词、势力与目录层级筛选）",
 )
 async def list_entities(
     game_id: str,
@@ -36,14 +41,36 @@ async def list_entities(
     entity_type: Annotated[EntityType | None, Query(alias="type")] = None,
     q: Annotated[str | None, Query(max_length=200)] = None,
     faction: Annotated[str | None, Query(max_length=120)] = None,
+    folder_path: Annotated[str | None, Query(alias="folderPath", max_length=300)] = None,
+    recursive: Annotated[bool, Query()] = True,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=500)] = 50,
 ) -> EntityListResponse:
-    """List entities in a single game with cover thumbnails and relation/asset counts."""
+    """List entities in a single game with folder hierarchy, pagination, and counts."""
     return await _get_entity_service(request).list_entities(
         game_id,
         entity_type=entity_type,
         q=q,
         faction=faction,
+        folder_path=folder_path,
+        recursive=recursive,
+        page=page,
+        page_size=page_size,
     )
+
+
+@router.post(
+    "/entities/batch-upsert",
+    response_model=EntityBatchUpsertResponse,
+    summary="批量创建或幂等更新结构化实体（单次最多 500 条）",
+)
+async def batch_upsert_entities(
+    game_id: str,
+    payload: EntityBatchUpsertRequest,
+    request: Request,
+) -> EntityBatchUpsertResponse:
+    """Atomically upsert multiple structured entities within a single game."""
+    return await _get_entity_service(request).batch_upsert_entities(game_id, payload)
 
 
 @router.post(
@@ -102,6 +129,51 @@ async def delete_entity(
 ) -> DeleteResultResponse:
     """Delete an entity and cascade-remove its relations and asset links."""
     return await _get_entity_service(request).delete_entity(game_id, entity_id)
+
+
+@router.get(
+    "/relations",
+    response_model=RelationListResponse,
+    summary="分页查询单游戏内的实体有向关系列表",
+)
+async def list_relations(
+    game_id: str,
+    request: Request,
+    entity_id: Annotated[str | None, Query(alias="entityId", max_length=64)] = None,
+    source_entity_id: Annotated[str | None, Query(alias="sourceEntityId", max_length=64)] = None,
+    target_entity_id: Annotated[str | None, Query(alias="targetEntityId", max_length=64)] = None,
+    relation_type: Annotated[str | None, Query(alias="relationType", max_length=80)] = None,
+    stage: Annotated[str | None, Query(max_length=120)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(alias="pageSize", ge=1, le=500)] = 50,
+) -> RelationListResponse:
+    """List directed relations inside a single game with optional filters and pagination."""
+    return await _get_entity_service(request).list_relations(
+        game_id,
+        entity_id=entity_id,
+        source_entity_id=source_entity_id,
+        target_entity_id=target_entity_id,
+        relation_type=relation_type,
+        stage=stage,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/relations/batch-upsert",
+    response_model=RelationBatchUpsertResponse,
+    summary="批量创建或幂等更新实体关系（支持按 UUID 或实体名称匹配，单次最多 500 条）",
+)
+async def batch_upsert_relations(
+    game_id: str,
+    payload: RelationBatchUpsertRequest,
+    request: Request,
+) -> RelationBatchUpsertResponse:
+    """Atomically upsert multiple directed entity relations inside a single game."""
+    return await _get_entity_service(request).batch_upsert_relations(game_id, payload)
 
 
 @router.post(

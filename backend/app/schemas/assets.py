@@ -10,6 +10,7 @@ from app.schemas.entities import (
     UUID_LOWER_RE,
     AssetRole,
     EntitySummaryResponse,
+    VlmCaptionSource,
     VlmStatus,
 )
 from app.schemas.games import IndexStatus
@@ -39,6 +40,7 @@ MAX_TAG_LENGTH = 60
 MAX_BATCH_ASSET_IDS = 200
 UploadItemStatus = Literal["created", "duplicate", "failed"]
 VectorSyncStatus = Literal["synced", "skipped", "unconfigured", "dim_mismatch", "error"]
+EditableCaptionSource = Literal["manual", "imported", "vlm"]
 
 
 class VectorSyncResponse(BaseModel):
@@ -136,6 +138,79 @@ class AssetEntitiesPutRequest(BaseModel):
         return self
 
 
+class AssetUploadManifestItem(BaseModel):
+    """Optional per-file metadata entry supplied via `manifest` on POST /assets/upload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str | None = Field(default=None, max_length=512)
+    originalName: str | None = Field(default=None, min_length=1, max_length=255)
+    entityId: str | None = Field(default=None, max_length=64)
+    assetRole: AssetRole | None = None
+    note: str | None = Field(default=None, max_length=500)
+    bindings: list[AssetEntityBindingInput] | None = Field(default=None, max_length=100)
+    tags: list[str] | None = None
+    vlmCaption: str | None = Field(default=None, max_length=4000)
+    captionSource: EditableCaptionSource | None = None
+    setAsEntityCover: bool = False
+
+    @field_validator("filename")
+    @classmethod
+    def _strip_filename(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("originalName")
+    @classmethod
+    def _validate_original_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("素材文件名不能为空")
+        return cleaned
+
+    @field_validator("entityId")
+    @classmethod
+    def _validate_entity_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not UUID_LOWER_RE.fullmatch(cleaned):
+            raise ValueError("entityId 必须为标准小写 UUID")
+        return cleaned
+
+    @field_validator("note", "vlmCaption")
+    @classmethod
+    def _strip_optional_text(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return normalize_tags(value)
+
+    @model_validator(mode="after")
+    def _ensure_unique_bindings(self) -> AssetUploadManifestItem:
+        if self.bindings:
+            seen: set[tuple[str, AssetRole]] = set()
+            for item in self.bindings:
+                key = (item.entityId, item.assetRole)
+                if key in seen:
+                    raise ValueError(
+                        f"manifest bindings 存在重复绑定：entityId={item.entityId}, "
+                        f"assetRole={item.assetRole}"
+                    )
+                seen.add(key)
+        return self
+
+
 class AssetUpdateRequest(BaseModel):
     """Request body for PATCH /api/v1/games/{gameId}/assets/{assetId}."""
 
@@ -144,6 +219,7 @@ class AssetUpdateRequest(BaseModel):
     originalName: str | None = Field(default=None, min_length=1, max_length=255)
     tags: list[str] | None = None
     vlmCaption: str | None = Field(default=None, max_length=4000)
+    captionSource: EditableCaptionSource | None = None
 
     @field_validator("originalName")
     @classmethod
@@ -269,10 +345,12 @@ class AssetItemResponse(BaseModel):
     sha256: str
     tags: list[str]
     vlmCaption: str
+    vlmCaptionSource: VlmCaptionSource = "none"
     vlmStatus: VlmStatus
     vlmError: str | None = None
     thumbUrl: str
     fileUrl: str
+    refUri: str = ""
     isGameCover: bool = False
     coverEntityIds: list[str] = Field(default_factory=list)
     entities: list[AssetEntityBindingResponse] = Field(default_factory=list)

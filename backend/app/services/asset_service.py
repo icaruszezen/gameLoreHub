@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import UploadFile
+from pydantic import ValidationError
 
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
@@ -27,11 +28,13 @@ from app.schemas.assets import (
     AssetBatchTagsResponse,
     AssetDetailResponse,
     AssetEntitiesPutRequest,
+    AssetEntityBindingInput,
     AssetEntityBindingResponse,
     AssetItemResponse,
     AssetListResponse,
     AssetUpdateRequest,
     AssetUploadItemResult,
+    AssetUploadManifestItem,
     AssetUploadResponse,
     VectorSyncResponse,
     normalize_tags,
@@ -40,6 +43,7 @@ from app.schemas.entities import (
     UUID_LOWER_RE,
     AssetRole,
     EntitySummaryResponse,
+    VlmCaptionSource,
     VlmStatus,
 )
 from app.schemas.games import DeleteResultResponse
@@ -56,6 +60,7 @@ from app.services.image_processing import (
     write_bytes_atomic,
 )
 from app.services.model_client import ModelNotConfiguredError
+from app.services.reference_protocol import build_ref_uri
 from app.services.settings_service import SettingsService
 from app.workers.job_manager import JobManager
 
@@ -106,6 +111,111 @@ def _sanitize_original_filename(raw_name: str | None, fallback_ext: str) -> str:
     return f"image.{fallback_ext}"
 
 
+def _parse_asset_upload_manifest(
+    raw_manifest: str | None,
+) -> tuple[list[AssetUploadManifestItem] | None, dict[str, AssetUploadManifestItem] | None]:
+    """Parse optional per-file manifest JSON for POST /assets/upload.
+
+    Accepts:
+    - JSON array aligned by index or `filename`: `[{...}, ...]`
+    - JSON object wrapper: `{"items": [{...}, ...]}`
+    - JSON map keyed by filename/basename: `{"a.png": {...}, ...}`
+    """
+    if raw_manifest is None:
+        return None, None
+    cleaned = raw_manifest.strip()
+    if not cleaned:
+        return None, None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise BadRequestError(
+            f"manifest 参数 JSON 格式非法：{exc.msg}",
+            code="INVALID_MANIFEST",
+        ) from exc
+
+    def _validate_item(raw_obj: Any, label: str) -> AssetUploadManifestItem:
+        if not isinstance(raw_obj, dict):
+            raise BadRequestError(
+                f"manifest 条目（{label}）必须为 JSON 对象",
+                code="INVALID_MANIFEST",
+            )
+        try:
+            return AssetUploadManifestItem.model_validate(raw_obj)
+        except ValidationError as exc:
+            first = exc.errors()[0] if exc.errors() else None
+            msg = first.get("msg", str(exc)) if isinstance(first, dict) else str(exc)
+            raise BadRequestError(
+                f"manifest 条目（{label}）参数校验失败：{msg}",
+                code="INVALID_MANIFEST",
+            ) from exc
+
+    if isinstance(parsed, list):
+        return [_validate_item(entry, f"#{idx + 1}") for idx, entry in enumerate(parsed)], None
+
+    if isinstance(parsed, dict):
+        if "items" in parsed and isinstance(parsed["items"], list) and len(parsed) == 1:
+            return (
+                [
+                    _validate_item(entry, f"#{idx + 1}")
+                    for idx, entry in enumerate(parsed["items"])
+                ],
+                None,
+            )
+        mapped: dict[str, AssetUploadManifestItem] = {}
+        for key, value in parsed.items():
+            if not isinstance(key, str) or not key.strip():
+                raise BadRequestError("manifest 映射键名必须为非空文件名", code="INVALID_MANIFEST")
+            item = _validate_item(value, key)
+            mapped[key.strip()] = item
+            base = key.replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if base and base not in mapped:
+                mapped[base] = item
+        return None, mapped
+
+    raise BadRequestError(
+        "manifest 必须为 JSON 数组或以文件名为键的 JSON 对象",
+        code="INVALID_MANIFEST",
+    )
+
+
+def _match_manifest_entry(
+    *,
+    index: int,
+    raw_filename: str | None,
+    manifest_list: list[AssetUploadManifestItem] | None,
+    manifest_map: dict[str, AssetUploadManifestItem] | None,
+) -> AssetUploadManifestItem | None:
+    cleaned_name = (raw_filename or "").strip()
+    basename = cleaned_name.replace("\\", "/").rsplit("/", 1)[-1].strip() if cleaned_name else ""
+
+    if manifest_map is not None:
+        if cleaned_name and cleaned_name in manifest_map:
+            return manifest_map[cleaned_name]
+        if basename and basename in manifest_map:
+            return manifest_map[basename]
+        return None
+
+    if manifest_list is not None:
+        has_named_entries = any(item.filename is not None for item in manifest_list)
+        if has_named_entries:
+            for item in manifest_list:
+                if item.filename is None:
+                    continue
+                item_base = item.filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+                if (cleaned_name and item.filename == cleaned_name) or (
+                    basename and (item.filename == basename or item_base == basename)
+                ):
+                    return item
+        if index < len(manifest_list):
+            candidate = manifest_list[index]
+            if candidate.filename is None:
+                return candidate
+        return None
+
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AssetBinaryTarget:
     """Resolved on-disk file information for streaming original or thumbnail binaries."""
@@ -128,6 +238,7 @@ class AssetService:
         vector_service: AssetVectorService | None = None,
         job_manager: JobManager | None = None,
         max_asset_size_bytes: int = 50 * 1024 * 1024,
+        max_assets_per_upload_batch: int = 100,
         thumb_max_edge: int = 400,
     ) -> None:
         self._global_db = global_db
@@ -136,6 +247,7 @@ class AssetService:
         self._vector_service = vector_service
         self._job_manager = job_manager
         self._max_asset_size_bytes = max_asset_size_bytes
+        self._max_assets_per_upload_batch = max_assets_per_upload_batch
         self._thumb_max_edge = thumb_max_edge
 
     async def _resolve_game_context(self, game_id: str) -> tuple[str, GameRecord, GameContext]:
@@ -180,11 +292,23 @@ class AssetService:
         note: str = "",
         tags: list[str] | None = None,
         auto_vlm: bool = False,
+        manifest: str | None = None,
     ) -> AssetUploadResponse:
-        """Upload images with per-file fault tolerance, SHA-256 dedupe, and optional auto-VLM."""
+        """Upload images with per-file manifest, batch limits, SHA-256 dedupe, and auto-VLM."""
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         if not files:
             raise BadRequestError("请至少选择一个图片文件上传", code="NO_FILES_PROVIDED")
+        if len(files) > self._max_assets_per_upload_batch:
+            raise BadRequestError(
+                f"单次批量上传最多支持 {self._max_assets_per_upload_batch} 张图片素材，请分批上传",
+                code="TOO_MANY_FILES",
+                details={
+                    "maxFiles": self._max_assets_per_upload_batch,
+                    "receivedFiles": len(files),
+                },
+            )
+
+        manifest_list, manifest_map = _parse_asset_upload_manifest(manifest)
 
         safe_entity_id: str | None = None
         effective_role: AssetRole = asset_role or "other"
@@ -207,33 +331,90 @@ class AssetService:
                 raise BadRequestError(str(exc), code="INVALID_TAGS") from exc
 
         results: list[AssetUploadItemResult] = []
+        caption_added_asset_ids: set[str] = set()
         created_count = 0
         duplicate_count = 0
         failed_count = 0
 
-        for upload in files:
+        for idx, upload in enumerate(files):
             display_name = (upload.filename or "").strip() or "未命名图片"
             try:
+                manifest_entry = _match_manifest_entry(
+                    index=idx,
+                    raw_filename=upload.filename,
+                    manifest_list=manifest_list,
+                    manifest_map=manifest_map,
+                )
+
+                file_bindings: list[AssetEntityBindingInput] = []
+                if manifest_entry is not None and manifest_entry.bindings is not None:
+                    file_bindings = list(manifest_entry.bindings)
+                elif manifest_entry is not None and manifest_entry.entityId is not None:
+                    file_bindings = [
+                        AssetEntityBindingInput(
+                            entityId=manifest_entry.entityId,
+                            assetRole=manifest_entry.assetRole or effective_role,
+                            note=(
+                                manifest_entry.note
+                                if manifest_entry.note is not None
+                                else cleaned_note
+                            ),
+                        )
+                    ]
+                elif safe_entity_id is not None:
+                    file_bindings = [
+                        AssetEntityBindingInput(
+                            entityId=safe_entity_id,
+                            assetRole=effective_role,
+                            note=cleaned_note,
+                        )
+                    ]
+
+                file_tags = (
+                    list(manifest_entry.tags)
+                    if (manifest_entry is not None and manifest_entry.tags is not None)
+                    else normalized_tags
+                )
+                file_caption = (
+                    manifest_entry.vlmCaption
+                    if (manifest_entry is not None and manifest_entry.vlmCaption)
+                    else ""
+                )
+                file_caption_source: VlmCaptionSource = (
+                    (manifest_entry.captionSource or "imported")
+                    if (manifest_entry is not None and file_caption)
+                    else "none"
+                )
+                set_as_cover = bool(manifest_entry and manifest_entry.setAsEntityCover)
+
                 raw_bytes = await self._read_upload_bounded(upload)
                 processed = await asyncio.to_thread(
                     process_image_bytes,
                     raw_bytes,
                     thumb_max_edge=self._thumb_max_edge,
                 )
-                original_name = _sanitize_original_filename(upload.filename, processed.ext)
-                item_result = await self._store_single_processed_asset(
+                raw_display_name = (
+                    manifest_entry.originalName
+                    if (manifest_entry is not None and manifest_entry.originalName)
+                    else upload.filename
+                )
+                original_name = _sanitize_original_filename(raw_display_name, processed.ext)
+                item_result, caption_added = await self._store_single_processed_asset(
                     ctx,
                     game_id=safe_game_id,
                     game_cover_asset_id=game_record.cover_asset_id,
                     original_name=original_name,
                     raw_bytes=raw_bytes,
                     processed=processed,
-                    entity_id=safe_entity_id,
-                    asset_role=effective_role,
-                    note=cleaned_note,
-                    tags=normalized_tags,
+                    bindings=file_bindings,
+                    tags=file_tags,
+                    vlm_caption=file_caption,
+                    vlm_caption_source=file_caption_source,
+                    set_as_entity_cover=set_as_cover,
                 )
                 results.append(item_result)
+                if caption_added and item_result.asset is not None:
+                    caption_added_asset_ids.add(item_result.asset.id)
                 if item_result.status == "created":
                     created_count += 1
                 elif item_result.status == "duplicate":
@@ -291,6 +472,12 @@ class AssetService:
                 aid = item.asset.id
                 if aid in seen_vlm:
                     continue
+                # Never overwrite protected manual/imported captions during auto-VLM.
+                if (
+                    item.asset.vlmCaptionSource in ("manual", "imported")
+                    and item.asset.vlmCaption.strip()
+                ):
+                    continue
                 # Enqueue created assets plus duplicate hits that are untagged or failed.
                 if item.status == "created" or (
                     item.status == "duplicate" and item.asset.vlmStatus in ("none", "error")
@@ -331,8 +518,18 @@ class AssetService:
                 if aid in queued_vlm_ids or aid in seen_sync:
                     continue
                 has_metadata = (
-                    (item.status == "created" and (bool(normalized_tags) or item.bindingAdded))
-                    or (item.status == "duplicate" and item.bindingAdded)
+                    (
+                        item.status == "created"
+                        and (
+                            bool(item.asset.tags)
+                            or item.bindingAdded
+                            or bool(item.asset.vlmCaption.strip())
+                        )
+                    )
+                    or (
+                        item.status == "duplicate"
+                        and (item.bindingAdded or aid in caption_added_asset_ids)
+                    )
                 )
                 if has_metadata:
                     seen_sync.add(aid)
@@ -343,6 +540,9 @@ class AssetService:
                     sync_ids,
                     strict=False,
                 )
+
+        if created_count >= 10:
+            await ctx.checkpoint_wal()
 
         return AssetUploadResponse(
             items=results,
@@ -365,42 +565,72 @@ class AssetService:
         original_name: str,
         raw_bytes: bytes,
         processed: ProcessedImage,
-        entity_id: str | None,
-        asset_role: AssetRole,
-        note: str,
+        bindings: list[AssetEntityBindingInput],
         tags: list[str],
-    ) -> AssetUploadItemResult:
+        vlm_caption: str = "",
+        vlm_caption_source: VlmCaptionSource = "none",
+        set_as_entity_cover: bool = False,
+    ) -> tuple[AssetUploadItemResult, bool]:
         """Persist a validated image inside the per-game write lock with SHA-256 deduplication."""
 
-        def _persist(conn: sqlite3.Connection) -> AssetUploadItemResult:
+        def _persist(conn: sqlite3.Connection) -> tuple[AssetUploadItemResult, bool]:
             now = utc_now_iso()
+            binding_entity_ids = [b.entityId for b in bindings]
+            if binding_entity_ids:
+                self._ensure_entities_exist_sync(
+                    conn,
+                    game_id=game_id,
+                    entity_ids=binding_entity_ids,
+                )
+
             existing = conn.execute(
-                "SELECT id FROM assets WHERE sha256 = ?",
+                "SELECT id, vlm_caption, vlm_caption_source FROM assets WHERE sha256 = ?",
                 (processed.sha256,),
             ).fetchone()
 
             if existing is not None:
                 existing_id = str(existing["id"])
                 binding_added = False
-                if entity_id is not None:
-                    self._ensure_entities_exist_sync(
-                        conn,
-                        game_id=game_id,
-                        entity_ids=[entity_id],
-                    )
-                    binding_added = self._attach_binding_if_absent_sync(
+                for binding in bindings:
+                    added = self._attach_binding_if_absent_sync(
                         conn,
                         asset_id=existing_id,
-                        entity_id=entity_id,
-                        asset_role=asset_role,
-                        note=note,
+                        entity_id=binding.entityId,
+                        asset_role=binding.assetRole,
+                        note=binding.note,
                         now=now,
                     )
-                    if binding_added:
-                        conn.execute(
-                            "UPDATE assets SET updated_at = ? WHERE id = ?",
-                            (now, existing_id),
-                        )
+                    if added:
+                        binding_added = True
+
+                caption_added = False
+                existing_caption = str(existing["vlm_caption"] or "")
+                existing_source = str(existing["vlm_caption_source"] or "none")
+                if (
+                    vlm_caption
+                    and not existing_caption.strip()
+                    and existing_source == "none"
+                ):
+                    conn.execute(
+                        """
+                        UPDATE assets
+                        SET vlm_caption = ?, vlm_caption_source = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (vlm_caption, vlm_caption_source, now, existing_id),
+                    )
+                    caption_added = True
+                elif binding_added:
+                    conn.execute(
+                        "UPDATE assets SET updated_at = ? WHERE id = ?",
+                        (now, existing_id),
+                    )
+
+                if set_as_entity_cover and bindings:
+                    conn.execute(
+                        "UPDATE entities SET cover_asset_id = ?, updated_at = ? WHERE id = ?",
+                        (existing_id, now, bindings[0].entityId),
+                    )
 
                 detail = self._get_asset_detail_sync(
                     conn,
@@ -413,20 +643,16 @@ class AssetService:
                     if binding_added
                     else "已存在相同素材，已复用已有资产"
                 )
-                return AssetUploadItemResult(
-                    filename=original_name,
-                    status="duplicate",
-                    duplicate=True,
-                    bindingAdded=binding_added,
-                    message=msg,
-                    asset=detail,
-                )
-
-            if entity_id is not None:
-                self._ensure_entities_exist_sync(
-                    conn,
-                    game_id=game_id,
-                    entity_ids=[entity_id],
+                return (
+                    AssetUploadItemResult(
+                        filename=original_name,
+                        status="duplicate",
+                        duplicate=True,
+                        bindingAdded=binding_added,
+                        message=msg,
+                        asset=detail,
+                    ),
+                    caption_added,
                 )
 
             asset_id = str(uuid.uuid4())
@@ -448,8 +674,9 @@ class AssetService:
                     INSERT INTO assets (
                         id, original_name, storage_name, thumb_name, mime_type,
                         file_size, width, height, sha256, tags_json,
-                        vlm_caption, vlm_status, vlm_error, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'none', NULL, ?, ?)
+                        vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', NULL, ?, ?)
                     """,
                     (
                         asset_id,
@@ -462,20 +689,30 @@ class AssetService:
                         processed.height,
                         processed.sha256,
                         json.dumps(tags, ensure_ascii=False),
+                        vlm_caption,
+                        vlm_caption_source if vlm_caption else "none",
                         now,
                         now,
                     ),
                 )
 
                 binding_added = False
-                if entity_id is not None:
-                    binding_added = self._attach_binding_if_absent_sync(
+                for binding in bindings:
+                    added = self._attach_binding_if_absent_sync(
                         conn,
                         asset_id=asset_id,
-                        entity_id=entity_id,
-                        asset_role=asset_role,
-                        note=note,
+                        entity_id=binding.entityId,
+                        asset_role=binding.assetRole,
+                        note=binding.note,
                         now=now,
+                    )
+                    if added:
+                        binding_added = True
+
+                if set_as_entity_cover and bindings:
+                    conn.execute(
+                        "UPDATE entities SET cover_asset_id = ?, updated_at = ? WHERE id = ?",
+                        (asset_id, now, bindings[0].entityId),
                     )
 
                 detail = self._get_asset_detail_sync(
@@ -496,13 +733,16 @@ class AssetService:
                         )
                 raise
 
-            return AssetUploadItemResult(
-                filename=original_name,
-                status="created",
-                duplicate=False,
-                bindingAdded=binding_added,
-                message="上传成功",
-                asset=detail,
+            return (
+                AssetUploadItemResult(
+                    filename=original_name,
+                    status="created",
+                    duplicate=False,
+                    bindingAdded=binding_added,
+                    message="上传成功",
+                    asset=detail,
+                ),
+                bool(vlm_caption),
             )
 
         return await ctx.run_write(_persist)
@@ -581,7 +821,7 @@ class AssetService:
 
         def _update(conn: sqlite3.Connection) -> AssetDetailResponse:
             existing = conn.execute(
-                "SELECT id FROM assets WHERE id = ?",
+                "SELECT id, vlm_caption FROM assets WHERE id = ?",
                 (safe_asset_id,),
             ).fetchone()
             if existing is None:
@@ -604,6 +844,20 @@ class AssetService:
             if "vlmCaption" in fields_set and payload.vlmCaption is not None:
                 assignments.append("vlm_caption = ?")
                 params.append(payload.vlmCaption)
+                next_source: VlmCaptionSource = (
+                    "none"
+                    if not payload.vlmCaption.strip()
+                    else (payload.captionSource or "manual")
+                )
+                assignments.append("vlm_caption_source = ?")
+                params.append(next_source)
+            elif (
+                "captionSource" in fields_set
+                and payload.captionSource is not None
+                and str(existing["vlm_caption"] or "").strip()
+            ):
+                assignments.append("vlm_caption_source = ?")
+                params.append(payload.captionSource)
 
             if assignments:
                 assignments.append("updated_at = ?")
@@ -937,6 +1191,8 @@ class AssetService:
 
         if paths_to_remove:
             await asyncio.to_thread(self._remove_files_sync, paths_to_remove)
+        if len(deleted_ids) >= 10:
+            await ctx.checkpoint_wal()
 
         return AssetBatchDeleteResponse(
             deletedCount=len(deleted_ids),
@@ -1184,10 +1440,12 @@ class AssetService:
             sha256=str(row["sha256"]),
             tags=_parse_json_list(row["tags_json"]),
             vlmCaption=str(row["vlm_caption"]),
+            vlmCaptionSource=row["vlm_caption_source"],
             vlmStatus=row["vlm_status"],
             vlmError=row["vlm_error"],
             thumbUrl=_build_asset_thumb_url(game_id, aid),
             fileUrl=_build_asset_file_url(game_id, aid),
+            refUri=build_ref_uri("asset", aid),
             isGameCover=(game_cover_asset_id == aid),
             coverEntityIds=cover_entity_ids,
             entities=bindings,
@@ -1208,7 +1466,8 @@ class AssetService:
             SELECT
                 id, original_name, storage_name, thumb_name, mime_type,
                 file_size, width, height, sha256, tags_json,
-                vlm_caption, vlm_status, vlm_error, created_at, updated_at
+                vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                created_at, updated_at
             FROM assets
             WHERE id = ?
             """,
@@ -1334,7 +1593,8 @@ class AssetService:
             SELECT
                 a.id, a.original_name, a.storage_name, a.thumb_name, a.mime_type,
                 a.file_size, a.width, a.height, a.sha256, a.tags_json,
-                a.vlm_caption, a.vlm_status, a.vlm_error, a.created_at, a.updated_at
+                a.vlm_caption, a.vlm_caption_source, a.vlm_status, a.vlm_error,
+                a.created_at, a.updated_at
             FROM assets a
             {where_sql}
             ORDER BY a.created_at DESC, a.id DESC

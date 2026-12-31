@@ -19,6 +19,7 @@ from typing import Any, Literal
 import docx
 import pymupdf
 import pymupdf4llm
+import yaml
 from docx.document import Document as DocxDocument
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
@@ -26,6 +27,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from app.errors import AppError
+from app.services.reference_protocol import is_gamelore_uri
 
 DocumentFormat = Literal["md", "txt", "pdf", "docx", "json"]
 
@@ -65,11 +67,62 @@ def extracted_cache_filename(doc_id: str) -> str:
 
 _TEXT_ENCODINGS: tuple[str, ...] = ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16", "big5")
 
-# Markdown heading & fence patterns
+# Markdown heading, frontmatter, thematic-break, link & fence patterns
 _ATX_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})(?:\s+(.*?))?\s*#*\s*$")
 _SETEXT_H1_RE = re.compile(r"^\s{0,3}=+\s*$")
 _SETEXT_H2_RE = re.compile(r"^\s{0,3}-+\s*$")
+_THEMATIC_BREAK_RE = re.compile(
+    r"^\s{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+)
+_FRONTMATTER_OPEN_RE = re.compile(r"^---[ \t]*$")
+_FRONTMATTER_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_ORDERED_LIST_RE = re.compile(r"^\s*\d+[.)]\s+")
+_KEY_VALUE_LINE_RE = re.compile(r"^[^:：\n]{1,32}[:：]\s*\S")
+_SETEXT_DISALLOWED_ENDINGS = (
+    "。",
+    "！",
+    "？",
+    "；",
+    "，",
+    "、",
+    ".",
+    "!",
+    "?",
+    ";",
+    ",",
+    "”",
+    "’",
+    "」",
+    "』",
+    '"',
+    "'",
+)
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`+[^`\n]*?`+)")
+_MD_IMAGE_RE = re.compile(
+    r"!\[([^\]]*)\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+)
+_MD_LINK_RE = re.compile(
+    r"(?<!!)\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+)
+_WIKI_EMBED_RE = re.compile(r"!\[\[([^\]\n]+)\]\]")
+_WIKI_LINK_RE = re.compile(r"(?<!!)\[\[([^\]\n]+)\]\]")
+_FILENAME_ONLY_ALT_RE = re.compile(
+    r"^(?:Pasted image\s+[\w\- .]+|[\w\-./]+)\.(?:png|jpe?g|webp|gif|bmp|svg|tiff?|avif|ico)$",
+    re.IGNORECASE,
+)
+_MEDIA_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|webp|gif|bmp|svg|tiff?|avif|ico|mp4|webm|mp3|wav|ogg|pdf)$",
+    re.IGNORECASE,
+)
+_PRESERVED_URL_PREFIXES = (
+    "http://",
+    "https://",
+    "mailto:",
+    "tel:",
+    "/api/v1/",
+    "data:image/",
+)
 
 # Conservative plain-text Chinese / English chapter & section heading heuristics
 _TXT_LEVEL1_RE = re.compile(
@@ -225,6 +278,7 @@ class ParsedSection:
 
     heading_path: str
     text: str
+    mergeable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +289,7 @@ class ParsedDocument:
     sections: list[ParsedSection]
     normalized_text: str
     item_count: int | None = None
+    frontmatter: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -328,20 +383,208 @@ def _finalize_section_text(lines: list[str]) -> str:
     return re.sub(r"\n{3,}", "\n\n", joined)
 
 
+def _extract_yaml_frontmatter(lines: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Strip leading YAML frontmatter (`--- ... ---`) and return `(metadata, body_lines)`."""
+    if len(lines) < 2 or not _FRONTMATTER_OPEN_RE.match(lines[0]):
+        return {}, lines
+
+    close_idx: int | None = None
+    for idx in range(1, min(len(lines), 400)):
+        if _FRONTMATTER_CLOSE_RE.match(lines[idx]):
+            close_idx = idx
+            break
+
+    if close_idx is None:
+        return {}, lines
+
+    raw_yaml = "\n".join(lines[1:close_idx])
+    if not raw_yaml.strip():
+        return {}, lines[close_idx + 1 :]
+
+    try:
+        loaded = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError:
+        # Fallback: accept simple YAML key: value blocks even with unquoted colons.
+        non_empty = [
+            ln for ln in lines[1:close_idx] if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        if not non_empty or not any(":" in ln for ln in non_empty):
+            return {}, lines
+        fallback_meta: dict[str, Any] = {}
+        for ln in non_empty:
+            if not ln[0].isspace() and ":" in ln:
+                k, v = ln.split(":", 1)
+                key = k.strip()
+                if key:
+                    fallback_meta[key] = v.strip().strip("'\"")
+        if not fallback_meta:
+            return {}, lines
+        return fallback_meta, lines[close_idx + 1 :]
+
+    if isinstance(loaded, dict):
+        cleaned_meta = {str(k).strip(): v for k, v in loaded.items() if str(k).strip()}
+        return cleaned_meta, lines[close_idx + 1 :]
+
+    # Not a YAML mapping (e.g. prose between two horizontal rules): keep document untouched.
+    return {}, lines
+
+
+def _is_preserved_markdown_url(target: str) -> bool:
+    cleaned = target.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if is_gamelore_uri(cleaned):
+        return True
+    return lowered.startswith(_PRESERVED_URL_PREFIXES)
+
+
+def _clean_markdown_inline_links(line: str) -> str:
+    """Clean relative dead links/images and wikilinks on a non-code line, preserving live URIs."""
+    if (
+        "](" not in line
+        and "[[" not in line
+    ):
+        return line
+
+    def _replace_images(match: re.Match[str]) -> str:
+        alt = (match.group(1) or "").strip()
+        target = (match.group(2) or match.group(3) or "").strip()
+        if _is_preserved_markdown_url(target):
+            return match.group(0)
+        if not alt or _FILENAME_ONLY_ALT_RE.fullmatch(alt):
+            return ""
+        return alt
+
+    def _replace_links(match: re.Match[str]) -> str:
+        label = match.group(1)
+        target = (match.group(2) or match.group(3) or "").strip()
+        if _is_preserved_markdown_url(target):
+            return match.group(0)
+        return label
+
+    def _replace_wiki_embed(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        target = inner.split("|", 1)[0].split("#", 1)[0].strip()
+        if not target or _MEDIA_EXT_RE.search(target):
+            return ""
+        parts = inner.split("|", 1)
+        return (parts[1].strip() if len(parts) == 2 and parts[1].strip() else target)
+
+    def _replace_wiki_link(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if "|" in inner:
+            target_part, alias_part = inner.split("|", 1)
+            alias = alias_part.strip()
+            if alias:
+                return alias
+            inner = target_part.strip()
+        if "#" in inner:
+            page_part, anchor_part = inner.split("#", 1)
+            return page_part.strip() or anchor_part.strip()
+        return inner.rsplit("/", 1)[-1].strip() or inner
+
+    # Preserve inline code spans (`...`) verbatim while cleaning surrounding prose.
+    segments = _INLINE_CODE_SPLIT_RE.split(line)
+    for i in range(0, len(segments), 2):
+        seg = segments[i]
+        if "](" in seg:
+            seg = _MD_IMAGE_RE.sub(_replace_images, seg)
+            seg = _MD_LINK_RE.sub(_replace_links, seg)
+        if "[[" in seg:
+            seg = _WIKI_EMBED_RE.sub(_replace_wiki_embed, seg)
+            seg = _WIKI_LINK_RE.sub(_replace_wiki_link, seg)
+        segments[i] = seg
+    cleaned = "".join(segments)
+    # Remove empty list bullet artifacts left after stripping standalone dead image lines.
+    if re.fullmatch(r"\s*[-*+]\s*", cleaned):
+        return ""
+    return cleaned
+
+
+def _document_uses_atx_headings(lines: list[str]) -> bool:
+    """Return True if the Markdown body contains any ATX headings outside fenced code blocks."""
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in lines:
+        if in_fence:
+            stripped = line.strip()
+            if (
+                stripped
+                and all(ch == fence_char for ch in stripped)
+                and len(stripped) >= fence_len
+            ):
+                in_fence = False
+            continue
+        fm = _FENCE_OPEN_RE.match(line)
+        if fm:
+            token = fm.group(1)
+            in_fence = True
+            fence_char = token[0]
+            fence_len = len(token)
+            continue
+        am = _ATX_HEADING_RE.match(line)
+        if am and (am.group(2) or "").strip():
+            return True
+    return False
+
+
+def _is_likely_setext_heading(
+    line: str,
+    next_line: str,
+    *,
+    is_h2: bool,
+    prev_line_nonempty: bool,
+    doc_has_atx: bool,
+) -> bool:
+    """Conservatively distinguish true Setext headings from prose followed by `---` dividers."""
+    if is_h2 and prev_line_nonempty:
+        return False
+
+    stripped = line.strip()
+    if not stripped:
+        return False
+    max_len = 60 if is_h2 else 80
+    if len(stripped) > max_len:
+        return False
+    if stripped.startswith(("-", "*", "+", ">", "|", "#", "!", "[", "<")):
+        return False
+    if _ORDERED_LIST_RE.match(stripped):
+        return False
+    if stripped.endswith(_SETEXT_DISALLOWED_ENDINGS):
+        return False
+    if _KEY_VALUE_LINE_RE.match(stripped):
+        return False
+    if "](" in stripped or "[[" in stripped:
+        return False
+
+    # In Markdown documents that already use ATX headings (`#`/`##`), exact `---` is almost
+    # always a horizontal thematic break rather than a Setext H2 underline.
+    if is_h2 and next_line.strip() == "---" and doc_has_atx:
+        return False
+
+    return True
+
+
 def parse_markdown_text(
     text: str,
     *,
     source_format: DocumentFormat = "md",
 ) -> ParsedDocument:
-    """Parse Markdown text into heading-scoped sections, honoring fenced code blocks."""
+    """Parse Markdown into heading-scoped sections, handling frontmatter, dividers & dead links."""
     normalized = _normalize_newlines(text)
     if not normalized.strip():
         raise DocumentParseError("文档内容为空，未提取到有效文本", code="EMPTY_DOCUMENT")
 
-    lines = normalized.split("\n")
+    raw_lines = normalized.split("\n")
+    frontmatter, lines = _extract_yaml_frontmatter(raw_lines)
+    doc_has_atx = _document_uses_atx_headings(lines)
+
     sections: list[ParsedSection] = []
     heading_stack: list[tuple[int, str]] = []
     buffer: list[str] = []
+    cleaned_body_lines: list[str] = []
 
     in_fence = False
     fence_char = ""
@@ -363,9 +606,10 @@ def parse_markdown_text(
     while idx < total_lines:
         line = lines[idx]
 
-        # Track fenced code blocks so '#' lines inside code blocks are never treated as headings.
+        # Track fenced code blocks so '#' lines & links inside code blocks remain untouched.
         if in_fence:
             buffer.append(line)
+            cleaned_body_lines.append(line)
             stripped = line.strip()
             if (
                 stripped
@@ -385,6 +629,7 @@ def parse_markdown_text(
             fence_char = token[0]
             fence_len = len(token)
             buffer.append(line)
+            cleaned_body_lines.append(line)
             idx += 1
             continue
 
@@ -393,30 +638,53 @@ def parse_markdown_text(
         if atx_match and (atx_match.group(2) or "").strip():
             _flush()
             level = len(atx_match.group(1))
-            _push_heading(heading_stack, level, atx_match.group(2))
+            clean_title = _clean_markdown_inline_links(atx_match.group(2))
+            _push_heading(heading_stack, level, clean_title)
+            cleaned_body_lines.append(f"{'#' * level} {_clean_heading_text(clean_title)}")
             idx += 1
             continue
 
-        # Setext headings: Title\n=== or Title\n---
-        if (
-            idx + 1 < total_lines
-            and line.strip()
-            and not line.lstrip().startswith(("-", "*", "+", ">", "|", "#"))
-            and len(line.strip()) <= 120
-        ):
+        # Setext headings: Title\n=== or Title\n--- (guarded against thematic-break misjudgment)
+        if idx + 1 < total_lines and line.strip():
             next_line = lines[idx + 1]
-            if _SETEXT_H1_RE.match(next_line):
+            prev_nonempty = bool(buffer and buffer[-1].strip())
+            if _SETEXT_H1_RE.match(next_line) and _is_likely_setext_heading(
+                line,
+                next_line,
+                is_h2=False,
+                prev_line_nonempty=prev_nonempty,
+                doc_has_atx=doc_has_atx,
+            ):
                 _flush()
-                _push_heading(heading_stack, 1, line)
+                clean_title = _clean_markdown_inline_links(line)
+                _push_heading(heading_stack, 1, clean_title)
+                cleaned_body_lines.append(f"# {_clean_heading_text(clean_title)}")
                 idx += 2
                 continue
-            if _SETEXT_H2_RE.match(next_line) and not (buffer and buffer[-1].strip()):
+            if _SETEXT_H2_RE.match(next_line) and _is_likely_setext_heading(
+                line,
+                next_line,
+                is_h2=True,
+                prev_line_nonempty=prev_nonempty,
+                doc_has_atx=doc_has_atx,
+            ):
                 _flush()
-                _push_heading(heading_stack, 2, line)
+                clean_title = _clean_markdown_inline_links(line)
+                _push_heading(heading_stack, 2, clean_title)
+                cleaned_body_lines.append(f"## {_clean_heading_text(clean_title)}")
                 idx += 2
                 continue
 
-        buffer.append(line)
+        # Standalone thematic breaks (--- / *** / ___) act as paragraph separators.
+        if _THEMATIC_BREAK_RE.match(line):
+            buffer.append("")
+            cleaned_body_lines.append("")
+            idx += 1
+            continue
+
+        cleaned_line = _clean_markdown_inline_links(line)
+        buffer.append(cleaned_line)
+        cleaned_body_lines.append(cleaned_line)
         idx += 1
 
     _flush()
@@ -425,7 +693,7 @@ def parse_markdown_text(
         # Document consisted solely of headings without body lines: preserve heading text cleanly.
         fallback = _finalize_section_text(
             [
-                _clean_heading_text(m.group(2) or "")
+                _clean_heading_text(_clean_markdown_inline_links(m.group(2) or ""))
                 for ln in lines
                 if (m := _ATX_HEADING_RE.match(ln)) and (m.group(2) or "").strip()
             ]
@@ -434,11 +702,12 @@ def parse_markdown_text(
             raise DocumentParseError("文档内容为空，未提取到有效文本", code="EMPTY_DOCUMENT")
         sections.append(ParsedSection(heading_path="", text=fallback))
 
-    clean_normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
+    clean_normalized = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_body_lines)).strip()
     return ParsedDocument(
         source_format=source_format,
         sections=sections,
         normalized_text=clean_normalized,
+        frontmatter=frontmatter,
     )
 
 
@@ -876,7 +1145,7 @@ def parse_json_bytes(
             if not body:
                 continue
             heading = f"条目 #{idx}"
-            sections.append(ParsedSection(heading_path=heading, text=body))
+            sections.append(ParsedSection(heading_path=heading, text=body, mergeable=False))
             md_blocks.append(f"## {heading}\n\n{body}")
             continue
 
@@ -885,7 +1154,7 @@ def parse_json_bytes(
             if not rendered:
                 continue
             heading = f"条目 #{idx}"
-            sections.append(ParsedSection(heading_path=heading, text=rendered))
+            sections.append(ParsedSection(heading_path=heading, text=rendered, mergeable=False))
             md_blocks.append(f"## {heading}\n\n{rendered}")
             continue
 
@@ -968,7 +1237,7 @@ def parse_json_bytes(
             heading_parts.append(entry_title)
         heading_path = " / ".join(heading_parts) if heading_parts else f"条目 #{idx}"
 
-        sections.append(ParsedSection(heading_path=heading_path, text=full_body))
+        sections.append(ParsedSection(heading_path=heading_path, text=full_body, mergeable=False))
         md_blocks.append(f"## {heading_path}\n\n{full_body}")
 
     if active_mapping.content_field and explicit_content_hits == 0:

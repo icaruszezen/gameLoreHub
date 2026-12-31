@@ -1,0 +1,35 @@
+# Version control & local environment
+.git
+.gitignore
+.env
+.env.*
+
+# Runtime persistent data (must be mounted at runtime, never baked into image)
+data/
+
+# Python caches, virtualenvs, and tests
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+backend/.venv/
+backend/.pytest_cache/
+backend/.ruff_cache/
+backend/tests/
+.venv/
+venv/
+
+# Frontend dependencies & local build output
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Docs, helper scripts, and editor artifacts
+agents/
+scripts/
+*.md
+Makefile
+LICENSE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

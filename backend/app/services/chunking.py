@@ -11,6 +11,7 @@ from app.services.document_parser import ParsedSection
 
 DEFAULT_CHUNK_SIZE = 600
 DEFAULT_CHUNK_OVERLAP = 80
+DEFAULT_MIN_CHUNK_SIZE = 120
 MIN_CHUNK_SIZE = 200
 MAX_CHUNK_SIZE = 4000
 
@@ -418,18 +419,153 @@ def _chunk_single_section(
     return chunks
 
 
+def _split_heading_hierarchy(heading_path: str) -> tuple[str, str, int]:
+    """Return `(parent_path, leaf_title, depth)` for a `' / '`-delimited heading_path."""
+    parts = [part.strip() for part in heading_path.split(" / ") if part.strip()]
+    if not parts:
+        return "", "", 0
+    if len(parts) == 1:
+        return "", parts[0], 1
+    return " / ".join(parts[:-1]), parts[-1], len(parts)
+
+
+def _format_merged_sibling_entry(section: ParsedSection, *, depth: int, leaf: str) -> str:
+    prefix = "#" * max(1, min(6, depth))
+    return f"{prefix} {leaf}\n{section.text.strip()}"
+
+
+def _format_merged_heading_path(parent: str, leaves: list[str]) -> str:
+    deduped: list[str] = []
+    for leaf in leaves:
+        if leaf and (not deduped or deduped[-1] != leaf):
+            deduped.append(leaf)
+    if not deduped:
+        return parent
+    if len(deduped) == 1:
+        return f"{parent} / {deduped[0]}" if parent else deduped[0]
+    joined = "、".join(deduped)
+    if len(deduped) <= 3 and len(joined) <= 60:
+        return f"{parent} / {joined}" if parent else joined
+    summary = f"{deduped[0]}～{deduped[-1]}（共 {len(deduped)} 节）"
+    return f"{parent} / {summary}" if parent else summary
+
+
+def _merge_short_sibling_sections(
+    sections: list[ParsedSection],
+    *,
+    chunk_size: int,
+    min_chunk_size: int,
+) -> list[ParsedSection]:
+    """Merge consecutive ultra-short same-parent sibling subsections within `chunk_size`.
+
+    - Preserves top-level chapter boundaries (depth < 2 are never merged across each other).
+    - Preserves non-mergeable structured sections (e.g. discrete JSON records).
+    - Keeps every merged subsection title inline so FTS5 and semantic search retain full context.
+    """
+    if min_chunk_size <= 0 or len(sections) <= 1:
+        return sections
+
+    merged_out: list[ParsedSection] = []
+    group: list[tuple[ParsedSection, str]] = []
+    group_parent = ""
+    group_depth = 0
+    group_rendered = ""
+
+    def _flush_group() -> None:
+        nonlocal group, group_parent, group_depth, group_rendered
+        if not group:
+            return
+        if len(group) == 1:
+            merged_out.append(group[0][0])
+        else:
+            leaves = [leaf for _, leaf in group]
+            merged_out.append(
+                ParsedSection(
+                    heading_path=_format_merged_heading_path(group_parent, leaves),
+                    text=group_rendered,
+                )
+            )
+        group = []
+        group_parent = ""
+        group_depth = 0
+        group_rendered = ""
+
+    for section in sections:
+        text = section.text.strip()
+        if not text:
+            continue
+
+        parent, leaf, depth = _split_heading_hierarchy(section.heading_path)
+        eligible = section.mergeable and depth >= 2 and bool(parent) and len(text) <= chunk_size
+        if not eligible:
+            _flush_group()
+            merged_out.append(section)
+            continue
+
+        if not group:
+            group = [(section, leaf)]
+            group_parent = parent
+            group_depth = depth
+            group_rendered = _format_merged_sibling_entry(section, depth=depth, leaf=leaf)
+            continue
+
+        same_sibling_level = parent == group_parent and depth == group_depth
+        if not same_sibling_level:
+            _flush_group()
+            group = [(section, leaf)]
+            group_parent = parent
+            group_depth = depth
+            group_rendered = _format_merged_sibling_entry(section, depth=depth, leaf=leaf)
+            continue
+
+        current_effective_len = (
+            len(group[0][0].text.strip()) if len(group) == 1 else len(group_rendered)
+        )
+        needs_merge = current_effective_len < min_chunk_size or len(text) < min_chunk_size
+        if not needs_merge:
+            _flush_group()
+            group = [(section, leaf)]
+            group_parent = parent
+            group_depth = depth
+            group_rendered = _format_merged_sibling_entry(section, depth=depth, leaf=leaf)
+            continue
+
+        next_entry = _format_merged_sibling_entry(section, depth=depth, leaf=leaf)
+        candidate = f"{group_rendered}\n\n{next_entry}"
+        if len(candidate) <= chunk_size:
+            group.append((section, leaf))
+            group_rendered = candidate
+        else:
+            _flush_group()
+            group = [(section, leaf)]
+            group_parent = parent
+            group_depth = depth
+            group_rendered = next_entry
+
+    _flush_group()
+    return merged_out
+
+
 def chunk_sections(
     sections: list[ParsedSection],
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    min_chunk_size: int = DEFAULT_MIN_CHUNK_SIZE,
 ) -> list[ChunkDraft]:
-    """Chunk parsed sections without ever merging across different heading_path values."""
+    """Chunk parsed sections, merging ultra-short same-parent sibling subsections."""
     size, overlap = validate_chunk_params(chunk_size, chunk_overlap)
+    effective_min = max(0, min(int(min_chunk_size), size // 2))
+    effective_sections = _merge_short_sibling_sections(
+        sections,
+        chunk_size=size,
+        min_chunk_size=effective_min,
+    )
+
     drafts: list[ChunkDraft] = []
     seq = 0
 
-    for section in sections:
+    for section in effective_sections:
         pieces = _chunk_single_section(
             section,
             chunk_size=size,

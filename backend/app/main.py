@@ -99,6 +99,7 @@ def create_app(
         vector_service=asset_vector_service,
         job_manager=job_manager,
         max_asset_size_bytes=active_settings.max_asset_size_bytes,
+        max_assets_per_upload_batch=active_settings.max_assets_per_upload_batch,
         thumb_max_edge=active_settings.asset_thumb_max_edge,
     )
     document_service = DocumentService(
@@ -108,6 +109,7 @@ def create_app(
         lore_vector_service=lore_vector_service,
         job_manager=job_manager,
         max_document_size_bytes=active_settings.max_document_size_bytes,
+        max_upload_files_per_batch=active_settings.max_documents_per_upload_batch,
     )
     mcp_server = create_mcp_server(
         settings=active_settings,

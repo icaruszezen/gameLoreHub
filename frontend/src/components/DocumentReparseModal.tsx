@@ -15,6 +15,7 @@ import { ApiError } from '../api/client'
 import {
   DEFAULT_CHUNK_OVERLAP,
   DEFAULT_CHUNK_SIZE,
+  DEFAULT_MIN_CHUNK_SIZE,
   reparseDocument,
   type DocumentItem,
   type DocumentReparseResponse,
@@ -46,6 +47,7 @@ function DocumentReparseModalInner({
 }: DocumentReparseModalProps) {
   const [chunkSize, setChunkSize] = useState<number>(DEFAULT_CHUNK_SIZE)
   const [chunkOverlap, setChunkOverlap] = useState<number>(DEFAULT_CHUNK_OVERLAP)
+  const [minChunkSize, setMinChunkSize] = useState<number>(DEFAULT_MIN_CHUNK_SIZE)
   const [overwriteManual, setOverwriteManual] = useState(false)
   const [serverManualCount, setServerManualCount] = useState<number | null>(null)
 
@@ -107,6 +109,7 @@ function DocumentReparseModalInner({
         overwriteManual: requiresOverwriteAck ? overwriteManual : false,
         chunkSize,
         chunkOverlap: Math.min(chunkOverlap, maxOverlap),
+        minChunkSize,
         jsonMapping,
       })
       await onReparsed(res)
@@ -225,6 +228,27 @@ function DocumentReparseModalInner({
                   typeof val === 'number' && Number.isFinite(val)
                     ? Math.max(0, Math.min(maxOverlap, Math.round(val)))
                     : DEFAULT_CHUNK_OVERLAP,
+                )
+              }
+            />
+          </div>
+          <div>
+            <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+              同级短小节合并阈值（0 关闭，默认 {DEFAULT_MIN_CHUNK_SIZE}）
+            </Text>
+            <InputNumber
+              style={{ width: '100%', marginTop: 4 }}
+              min={0}
+              max={1000}
+              step={20}
+              value={minChunkSize}
+              disabled={submitting}
+              suffix="字"
+              onChange={(val) =>
+                setMinChunkSize(
+                  typeof val === 'number' && Number.isFinite(val)
+                    ? Math.max(0, Math.min(1000, Math.round(val)))
+                    : DEFAULT_MIN_CHUNK_SIZE,
                 )
               }
             />

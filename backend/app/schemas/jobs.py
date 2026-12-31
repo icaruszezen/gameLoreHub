@@ -81,6 +81,7 @@ class VlmBatchRequest(BaseModel):
 
     assetIds: list[str] | None = None
     force: bool = False
+    overwriteManual: bool = False
     onlyFailed: bool = False
 
     @field_validator("assetIds")
@@ -105,6 +106,7 @@ class VlmBatchResponse(BaseModel):
     queuedCount: int = 0
     queuedAssetIds: list[str] = Field(default_factory=list)
     skippedDoneCount: int = 0
+    skippedProtectedCount: int = 0
     skippedInProgressCount: int = 0
     missingAssetIds: list[str] = Field(default_factory=list)
     message: str

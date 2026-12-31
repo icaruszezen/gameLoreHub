@@ -38,6 +38,7 @@ from app.services.asset_vector_service import (
 from app.services.chunking import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
+    DEFAULT_MIN_CHUNK_SIZE,
     ChunkDraft,
     chunk_sections,
 )
@@ -49,6 +50,7 @@ from app.services.document_parser import (
     extracted_cache_filename,
     parse_document_file,
 )
+from app.services.folder_utils import normalize_folder_path
 from app.services.image_processing import prepare_image_for_vlm, write_bytes_atomic
 from app.services.lore_vector_service import (
     ChunkVectorInput,
@@ -62,6 +64,7 @@ from app.services.lore_vector_service import (
     upsert_chunk_vectors_sync,
 )
 from app.services.model_client import ModelClientService, VlmEntityHint
+from app.services.reference_protocol import extract_gamelore_references
 
 logger = logging.getLogger("gamelorehub.job_manager")
 
@@ -218,6 +221,7 @@ class DocIngestTaskSpec:
     json_mapping: JsonFieldMapping | None = None
     chunk_size: int = DEFAULT_CHUNK_SIZE
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
+    min_chunk_size: int = DEFAULT_MIN_CHUNK_SIZE
     is_reparse: bool = False
 
 
@@ -230,6 +234,7 @@ class _RunningJob:
     job_type: JobType
     asset_ids: list[str] = field(default_factory=list)
     document_ids: list[str] = field(default_factory=list)
+    overwrite_manual: bool = False
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
 
@@ -431,28 +436,34 @@ class JobManager:
 
         def _prepare(
             conn: sqlite3.Connection,
-        ) -> tuple[JobResponse | None, list[str], int, int, list[str]]:
+        ) -> tuple[JobResponse | None, list[str], int, int, int, list[str]]:
+            skipped_done = 0
+            skipped_protected = 0
+            skipped_in_progress = 0
+            missing_ids: list[str] = []
+            queued_ids: list[str] = []
+
             if payload.assetIds is not None:
                 target_ids = payload.assetIds
                 placeholders = ", ".join("?" for _ in target_ids)
                 rows = conn.execute(
                     f"""
-                    SELECT id, vlm_status
+                    SELECT id, vlm_status, vlm_caption, vlm_caption_source
                     FROM assets
                     WHERE id IN ({placeholders})
                     """,
                     target_ids,
                 ).fetchall()
-                status_map = {str(r["id"]): str(r["vlm_status"]) for r in rows}
-                missing_ids = [aid for aid in target_ids if aid not in status_map]
+                row_map = {str(r["id"]): r for r in rows}
+                missing_ids = [aid for aid in target_ids if aid not in row_map]
 
-                queued_ids: list[str] = []
-                skipped_done = 0
-                skipped_in_progress = 0
                 for aid in target_ids:
-                    st = status_map.get(aid)
-                    if st is None:
+                    row = row_map.get(aid)
+                    if row is None:
                         continue
+                    st = str(row["vlm_status"])
+                    has_caption = bool(str(row["vlm_caption"] or "").strip())
+                    source = str(row["vlm_caption_source"] or "none")
                     if st in ("queued", "running"):
                         skipped_in_progress += 1
                         continue
@@ -460,27 +471,53 @@ class JobManager:
                         if st == "done":
                             skipped_done += 1
                         continue
-                    if st == "done" and not payload.force:
-                        skipped_done += 1
-                        continue
+                    if not payload.force:
+                        if has_caption and source in ("manual", "imported"):
+                            skipped_protected += 1
+                            continue
+                        if st == "done":
+                            skipped_done += 1
+                            continue
+                    else:
+                        if (
+                            has_caption
+                            and source == "manual"
+                            and not payload.overwriteManual
+                        ):
+                            skipped_protected += 1
+                            continue
                     queued_ids.append(aid)
             else:
-                # onlyFailed=True without explicit assetIds -> retry all failed assets in the game.
+                # onlyFailed=True without explicit assetIds -> retry failed assets in the game.
                 rows = conn.execute(
                     """
-                    SELECT id
+                    SELECT id, vlm_caption, vlm_caption_source
                     FROM assets
                     WHERE vlm_status = 'error'
                     ORDER BY updated_at DESC, id ASC
                     """
                 ).fetchall()
-                queued_ids = [str(r["id"]) for r in rows]
-                missing_ids = []
-                skipped_done = 0
-                skipped_in_progress = 0
+                for r in rows:
+                    has_caption = bool(str(r["vlm_caption"] or "").strip())
+                    source = str(r["vlm_caption_source"] or "none")
+                    if (
+                        has_caption
+                        and source == "manual"
+                        and not payload.overwriteManual
+                    ):
+                        skipped_protected += 1
+                        continue
+                    queued_ids.append(str(r["id"]))
 
             if not queued_ids:
-                return None, [], skipped_done, skipped_in_progress, missing_ids
+                return (
+                    None,
+                    [],
+                    skipped_done,
+                    skipped_protected,
+                    skipped_in_progress,
+                    missing_ids,
+                )
 
             now = utc_now_iso()
             job_id = str(uuid.uuid4())
@@ -518,6 +555,7 @@ class JobManager:
                 _row_to_job_response(job_row),
                 queued_ids,
                 skipped_done,
+                skipped_protected,
                 skipped_in_progress,
                 missing_ids,
             )
@@ -526,12 +564,17 @@ class JobManager:
             job,
             queued_ids,
             skipped_done,
+            skipped_protected,
             skipped_in_progress,
             missing_ids,
         ) = await ctx.run_write(_prepare)
 
         if job is None or not queued_ids:
             parts: list[str] = []
+            if skipped_protected > 0:
+                parts.append(
+                    f"{skipped_protected} 张含人工精修/外部导入描述（受保护未覆盖）"
+                )
             if skipped_done > 0:
                 parts.append(f"{skipped_done} 张已打标（未勾选覆盖）")
             if skipped_in_progress > 0:
@@ -549,6 +592,7 @@ class JobManager:
                 queuedCount=0,
                 queuedAssetIds=[],
                 skippedDoneCount=skipped_done,
+                skippedProtectedCount=skipped_protected,
                 skippedInProgressCount=skipped_in_progress,
                 missingAssetIds=missing_ids,
                 message=summary,
@@ -559,6 +603,7 @@ class JobManager:
             game_id=safe_game_id,
             job_type="vlm_batch",
             asset_ids=queued_ids,
+            overwrite_manual=payload.overwriteManual,
         )
         await self._register_running_job(running)
         running.task = asyncio.create_task(
@@ -571,15 +616,21 @@ class JobManager:
             name=f"vlm-batch-{safe_game_id[:8]}-{job.id[:8]}",
         )
 
-        msg = f"已启动批量语义打标任务，共 {len(queued_ids)} 张素材"
+        skip_notes: list[str] = []
+        if skipped_protected > 0:
+            skip_notes.append(f"{skipped_protected} 张受保护描述")
         if skipped_done > 0:
-            msg += f"（已跳过 {skipped_done} 张已打标素材）"
+            skip_notes.append(f"{skipped_done} 张已打标素材")
+        msg = f"已启动批量语义打标任务，共 {len(queued_ids)} 张素材"
+        if skip_notes:
+            msg += f"（已跳过 {'、'.join(skip_notes)}）"
         return VlmBatchResponse(
             jobId=job.id,
             job=job,
             queuedCount=len(queued_ids),
             queuedAssetIds=queued_ids,
             skippedDoneCount=skipped_done,
+            skippedProtectedCount=skipped_protected,
             skippedInProgressCount=skipped_in_progress,
             missingAssetIds=missing_ids,
             message=msg,
@@ -1001,9 +1052,10 @@ class JobManager:
             )
 
             # 3. Persist caption & merged tags before embedding so VLM output is never lost.
+            # Guard against concurrent manual edits made while this VLM request was in flight.
             def _save_caption(conn: sqlite3.Connection) -> bool:
                 row = conn.execute(
-                    "SELECT tags_json FROM assets WHERE id = ?",
+                    "SELECT tags_json, vlm_caption, vlm_caption_source FROM assets WHERE id = ?",
                     (asset_id,),
                 ).fetchone()
                 if row is None:
@@ -1011,10 +1063,34 @@ class JobManager:
                 existing_tags = _parse_json_str_list(row["tags_json"])
                 merged_tags = _merge_vlm_tags(existing_tags, vlm_result.suggested_tags)
                 now = utc_now_iso()
+                existing_caption = str(row["vlm_caption"] or "")
+                existing_source = str(row["vlm_caption_source"] or "none")
+                if (
+                    existing_source == "manual"
+                    and existing_caption.strip()
+                    and not running.overwrite_manual
+                ):
+                    conn.execute(
+                        """
+                        UPDATE assets
+                        SET tags_json = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            json.dumps(merged_tags, ensure_ascii=False),
+                            now,
+                            asset_id,
+                        ),
+                    )
+                    return True
+
                 conn.execute(
                     """
                     UPDATE assets
-                    SET vlm_caption = ?, tags_json = ?, updated_at = ?
+                    SET vlm_caption = ?,
+                        vlm_caption_source = 'vlm',
+                        tags_json = ?,
+                        updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -1223,6 +1299,8 @@ class JobManager:
             )
 
         await self._safe_run_write(ctx, _finish)
+        if not ctx.is_closed:
+            await ctx.checkpoint_wal()
 
     async def _finalize_cancelled_vlm_job(
         self,
@@ -1363,6 +1441,8 @@ class JobManager:
                         embedding_model=target_model,
                     ),
                 )
+                if not ctx.is_closed:
+                    await ctx.checkpoint_wal()
                 return
 
             recreated = False
@@ -1662,6 +1742,8 @@ class JobManager:
                 )
 
             await self._safe_run_write(ctx, _finish_reindex)
+            if not ctx.is_closed:
+                await ctx.checkpoint_wal()
         except asyncio.CancelledError:
             await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
             return
@@ -1954,12 +2036,13 @@ class JobManager:
                 total_chunks_created += len(chunks)
                 created_chunk_ids = await self._safe_run_write(
                     ctx,
-                    lambda conn, _id=spec.document_id, _chunks=chunks: (
+                    lambda conn, _id=spec.document_id, _chunks=chunks, _fm=parsed.frontmatter: (
                         self._record_doc_ingest_success_sync(
                             conn,
                             job_id=job_id,
                             document_id=_id,
                             chunks=_chunks,
+                            frontmatter=_fm,
                             skip_doc_write=False,
                         )
                     ),
@@ -2035,6 +2118,7 @@ class JobManager:
             parsed.sections,
             chunk_size=spec.chunk_size,
             chunk_overlap=spec.chunk_overlap,
+            min_chunk_size=spec.min_chunk_size,
         )
         if not chunks:
             raise DocumentParseError(
@@ -2050,16 +2134,17 @@ class JobManager:
         job_id: str,
         document_id: str,
         chunks: list[ChunkDraft] | None,
+        frontmatter: dict[str, Any] | None = None,
         skip_doc_write: bool,
     ) -> list[str]:
         now = utc_now_iso()
         created_chunk_ids: list[str] = []
         if not skip_doc_write and chunks is not None:
-            doc_exists = conn.execute(
-                "SELECT 1 FROM documents WHERE id = ?",
+            doc_row = conn.execute(
+                "SELECT folder_path FROM documents WHERE id = ?",
                 (document_id,),
             ).fetchone()
-            if doc_exists is not None:
+            if doc_row is not None:
                 old_rows = conn.execute(
                     "SELECT id FROM chunks WHERE document_id = ?",
                     (document_id,),
@@ -2070,11 +2155,34 @@ class JobManager:
                     delete_chunk_vectors_sync(conn, old_chunk_ids)
                 conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
 
+                # Resolve any gamelore://entity/<uuid> links strictly within this game's DB.
+                per_chunk_candidate_entities: list[list[str]] = []
+                all_candidate_entity_ids: set[str] = set()
+                for draft in chunks:
+                    refs = extract_gamelore_references(f"{draft.heading_path}\n{draft.content}")
+                    per_chunk_candidate_entities.append(refs.entity_ids)
+                    all_candidate_entity_ids.update(refs.entity_ids)
+
+                valid_entity_ids: set[str] = set()
+                if all_candidate_entity_ids:
+                    cand_list = list(all_candidate_entity_ids)
+                    placeholders = ", ".join("?" for _ in cand_list)
+                    erows = conn.execute(
+                        f"SELECT id FROM entities WHERE id IN ({placeholders})",
+                        cand_list,
+                    ).fetchall()
+                    valid_entity_ids = {str(r["id"]) for r in erows}
+
                 chunk_rows: list[tuple[Any, ...]] = []
                 fts_entries: list[tuple[str, str, str]] = []
-                for draft in chunks:
+                for draft, cand_entities in zip(
+                    chunks,
+                    per_chunk_candidate_entities,
+                    strict=True,
+                ):
                     cid = str(uuid.uuid4())
                     created_chunk_ids.append(cid)
+                    linked_ids = [eid for eid in cand_entities if eid in valid_entity_ids]
                     chunk_rows.append(
                         (
                             cid,
@@ -2083,6 +2191,7 @@ class JobManager:
                             draft.heading_path,
                             draft.content,
                             draft.token_estimate,
+                            json.dumps(linked_ids, ensure_ascii=False),
                             now,
                         )
                     )
@@ -2094,21 +2203,36 @@ class JobManager:
                         id, document_id, seq_index, heading_path, content,
                         token_estimate, linked_entity_ids_json, is_manual_edited,
                         embedding_status, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, '[]', 0, 'pending', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?)
                     """,
                     chunk_rows,
                 )
                 bulk_insert_chunks_fts_sync(conn, fts_entries)
+
+                # Backfill documents.folder_path from YAML frontmatter if currently empty.
+                next_folder_path = str(doc_row["folder_path"] or "")
+                if not next_folder_path and isinstance(frontmatter, dict):
+                    for key in ("folderPath", "folder_path", "folder"):
+                        raw_folder = frontmatter.get(key)
+                        if isinstance(raw_folder, str) and raw_folder.strip():
+                            try:
+                                next_folder_path = normalize_folder_path(raw_folder)
+                            except ValueError:
+                                next_folder_path = ""
+                            if next_folder_path:
+                                break
+
                 conn.execute(
                     """
                     UPDATE documents
                     SET status = 'ready',
                         chunk_count = ?,
+                        folder_path = ?,
                         error_message = NULL,
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (len(chunks), now, document_id),
+                    (len(chunks), next_folder_path, now, document_id),
                 )
 
         row = conn.execute(
@@ -2262,6 +2386,8 @@ class JobManager:
             )
 
         await self._safe_run_write(ctx, _finish)
+        if not ctx.is_closed:
+            await ctx.checkpoint_wal()
 
     async def _finalize_cancelled_doc_ingest_job(
         self,

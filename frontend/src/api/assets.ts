@@ -3,6 +3,7 @@ import type {
   AssetRole,
   EntitySummary,
   EntityType,
+  VlmCaptionSource,
   VlmStatus,
 } from './entities'
 import type { DeleteResultResponse, IndexStatus } from './games'
@@ -36,6 +37,15 @@ export const VLM_STATUS_LABELS: Record<VlmStatus, string> = {
   done: '已打标',
   error: '打标失败',
 }
+
+export const VLM_CAPTION_SOURCE_LABELS: Record<VlmCaptionSource, string> = {
+  none: '无描述',
+  vlm: 'VLM 生成',
+  manual: '人工精修',
+  imported: '外部导入',
+}
+
+export const MAX_UPLOAD_ASSETS_PER_BATCH = 100
 
 export const ACCEPTED_IMAGE_EXTENSIONS =
   '.png,.jpg,.jpeg,.webp,.gif,.bmp,.tiff,.tif,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff'
@@ -92,10 +102,12 @@ export interface AssetItem {
   sha256: string
   tags: string[]
   vlmCaption: string
+  vlmCaptionSource: VlmCaptionSource
   vlmStatus: VlmStatus
   vlmError: string | null
   thumbUrl: string
   fileUrl: string
+  refUri: string
   isGameCover: boolean
   coverEntityIds: string[]
   entities: AssetEntityBindingItem[]
@@ -185,6 +197,7 @@ export interface AssetUpdatePayload {
   originalName?: string
   tags?: string[]
   vlmCaption?: string
+  captionSource?: 'manual' | 'imported' | 'vlm'
 }
 
 export interface AssetBatchEntitiesPayload {

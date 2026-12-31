@@ -1,0 +1,35 @@
+services:
+  gamelorehub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gamelorehub:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${GAMELORE_DOCKER_BIND_HOST:-0.0.0.0}:${GAMELORE_DOCKER_PORT:-8000}:8000"
+    environment:
+      GAMELORE_ENV: production
+      GAMELORE_HOST: 0.0.0.0
+      GAMELORE_PORT: 8000
+      GAMELORE_LOG_LEVEL: ${GAMELORE_LOG_LEVEL:-INFO}
+      GAMELORE_DATA_DIR: /app/data
+      GAMELORE_FRONTEND_DIST_DIR: /app/frontend/dist
+      GAMELORE_MAX_ASSET_SIZE_MB: ${GAMELORE_MAX_ASSET_SIZE_MB:-50}
+      GAMELORE_MAX_DOCUMENT_SIZE_MB: ${GAMELORE_MAX_DOCUMENT_SIZE_MB:-50}
+      GAMELORE_MAX_ASSETS_PER_UPLOAD_BATCH: ${GAMELORE_MAX_ASSETS_PER_UPLOAD_BATCH:-100}
+      GAMELORE_MAX_DOCUMENTS_PER_UPLOAD_BATCH: ${GAMELORE_MAX_DOCUMENTS_PER_UPLOAD_BATCH:-100}
+      GAMELORE_ASSET_THUMB_MAX_EDGE: ${GAMELORE_ASSET_THUMB_MAX_EDGE:-400}
+      TZ: ${TZ:-Asia/Shanghai}
+      PUID: ${PUID:-}
+      PGID: ${PGID:-}
+    volumes:
+      - "${GAMELORE_HOST_DATA_DIR:-./data}:/app/data"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

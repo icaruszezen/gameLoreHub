@@ -4,6 +4,7 @@ import {
   AutoComplete,
   Button,
   Collapse,
+  Input,
   InputNumber,
   Modal,
   Select,
@@ -16,6 +17,7 @@ import type { UploadFile } from 'antd'
 import {
   AlertCircle,
   CheckCircle2,
+  CopyCheck,
   FileJson2,
   FileUp,
   SlidersHorizontal,
@@ -27,9 +29,11 @@ import {
   ACCEPTED_DOCUMENT_EXTENSIONS,
   DEFAULT_CHUNK_OVERLAP,
   DEFAULT_CHUNK_SIZE,
+  DEFAULT_MIN_CHUNK_SIZE,
   DOCUMENT_CATEGORY_LABELS,
   DOCUMENT_CATEGORY_LIST,
   isJsonFilename,
+  MAX_UPLOAD_DOCUMENTS_PER_BATCH,
   uploadDocuments,
   type DocumentCategory,
   type DocumentUploadResponse,
@@ -101,6 +105,7 @@ function DocumentUploadModalInner({
     })),
   )
   const [category, setCategory] = useState<DocumentCategory>(initialCategory)
+  const [folderPath, setFolderPath] = useState('')
 
   // Optional JSON field mapping state (blank = backend auto-detection).
   const [itemsPath, setItemsPath] = useState('')
@@ -113,6 +118,7 @@ function DocumentUploadModalInner({
   // Optional advanced chunking parameters.
   const [chunkSize, setChunkSize] = useState<number>(DEFAULT_CHUNK_SIZE)
   const [chunkOverlap, setChunkOverlap] = useState<number>(DEFAULT_CHUNK_OVERLAP)
+  const [minChunkSize, setMinChunkSize] = useState<number>(DEFAULT_MIN_CHUNK_SIZE)
 
   const [uploading, setUploading] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -201,6 +207,10 @@ function DocumentUploadModalInner({
       setErrorMsg('请先选择或拖拽至少一个知识文档文件')
       return
     }
+    if (stagedFiles.length > MAX_UPLOAD_DOCUMENTS_PER_BATCH) {
+      setErrorMsg(`单次最多导入 ${MAX_UPLOAD_DOCUMENTS_PER_BATCH} 份文档，请分批上传`)
+      return
+    }
     setErrorMsg(null)
     setUploading(true)
     try {
@@ -227,13 +237,15 @@ function DocumentUploadModalInner({
       const res = await uploadDocuments(gameId, {
         files: stagedFiles.map((entry) => entry.file),
         category,
+        folderPath: folderPath.trim() || undefined,
         jsonMapping,
         chunkSize,
         chunkOverlap: Math.min(chunkOverlap, maxOverlap),
+        minChunkSize,
       })
       setResult(res)
       await onUploaded(res)
-      if (res.failedCount === 0 && res.queuedCount > 0) {
+      if (res.failedCount === 0 && res.duplicateCount === 0 && res.queuedCount > 0) {
         onClose()
       }
     } catch (err) {
@@ -388,6 +400,19 @@ function DocumentUploadModalInner({
                   disabled={uploading}
                   options={categoryOptions}
                   onChange={(val) => setCategory(val)}
+                />
+              </div>
+              <div className="glh-doc-modal-field" style={{ marginTop: 10 }}>
+                <Text strong style={{ fontSize: 13 }}>
+                  目录层级路径（可选）
+                </Text>
+                <Input
+                  style={{ marginTop: 6 }}
+                  value={folderPath}
+                  disabled={uploading}
+                  maxLength={300}
+                  placeholder="例如：剧情/主线/第一章（留空归入根目录，支持 / 分隔）"
+                  onChange={(e) => setFolderPath(e.target.value)}
                 />
               </div>
             </div>
@@ -563,6 +588,27 @@ function DocumentUploadModalInner({
                           }
                         />
                       </div>
+                      <div>
+                        <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+                          同级短小节合并阈值（0 关闭，默认 {DEFAULT_MIN_CHUNK_SIZE}）
+                        </Text>
+                        <InputNumber
+                          style={{ width: '100%', marginTop: 4 }}
+                          min={0}
+                          max={1000}
+                          step={20}
+                          value={minChunkSize}
+                          disabled={uploading}
+                          suffix="字"
+                          onChange={(val) =>
+                            setMinChunkSize(
+                              typeof val === 'number' && Number.isFinite(val)
+                                ? Math.max(0, Math.min(1000, Math.round(val)))
+                                : DEFAULT_MIN_CHUNK_SIZE,
+                            )
+                          }
+                        />
+                      </div>
                     </div>
                   ),
                 },
@@ -572,13 +618,15 @@ function DocumentUploadModalInner({
         ) : (
           <div className="glh-doc-upload-result">
             <Alert
-              type={result.queuedCount > 0 ? 'warning' : 'error'}
-              showIcon
-              title={
-                result.queuedCount > 0
-                  ? `已提交 ${result.queuedCount} 份文档进入后台解析队列，${result.failedCount} 份文件未通过前置校验`
-                  : `全部 ${result.failedCount} 份文件未通过前置校验，未创建解析任务`
+              type={
+                result.failedCount > 0
+                  ? result.queuedCount > 0 || result.duplicateCount > 0
+                    ? 'warning'
+                    : 'error'
+                  : 'info'
               }
+              showIcon
+              title={`共处理 ${result.totalCount} 份文档：提交解析 ${result.queuedCount} 份，SHA-256 去重复用 ${result.duplicateCount} 份，未通过校验 ${result.failedCount} 份`}
             />
             <div className="glh-doc-staged-scroll" style={{ marginTop: 10 }}>
               {result.items.map((item, idx) => (
@@ -589,6 +637,12 @@ function DocumentUploadModalInner({
                         size={15}
                         strokeWidth={1.75}
                         style={{ color: '#2E6F40', flexShrink: 0 }}
+                      />
+                    ) : item.status === 'duplicate' ? (
+                      <CopyCheck
+                        size={15}
+                        strokeWidth={1.75}
+                        style={{ color: '#1677ff', flexShrink: 0 }}
                       />
                     ) : (
                       <AlertCircle
