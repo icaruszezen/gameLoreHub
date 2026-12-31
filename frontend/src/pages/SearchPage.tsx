@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router'
+import { useNavigate, useParams, useSearchParams } from 'react-router'
 import {
   Alert,
   App as AntdApp,
@@ -118,6 +118,7 @@ function loreHitToChunkItem(hit: LoreSearchHit): ChunkItem {
 export function SearchPage() {
   const { gameId } = useParams<{ gameId: string }>()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { message, modal } = AntdApp.useApp()
   const { games, loading: gamesLoading, refreshGames } = useGames()
   const {
@@ -131,9 +132,12 @@ export function SearchPage() {
     [games, gameId],
   )
 
+  const urlQueryParam = searchParams.get('q')?.trim() ?? ''
+
   // Search query & parameters (queryInput is intentionally preserved across game switches!).
   const [trackedGameId, setTrackedGameId] = useState<string | undefined>(gameId)
-  const [queryInput, setQueryInput] = useState('')
+  const [queryInput, setQueryInput] = useState(() => urlQueryParam)
+  const consumedUrlQueryRef = useRef<string | null>(null)
   const [mode, setMode] = useState<SearchMode>('all')
   const [topK, setTopK] = useState<number>(8)
   const [rerankMode, setRerankMode] = useState<RerankOverride>('global')
@@ -368,6 +372,24 @@ export function SearchPage() {
       topK,
     ],
   )
+
+  // Auto-run search when navigated with `?q=...` (e.g. from Character Detail Page).
+  useEffect(() => {
+    if (!gameId || !game || !urlQueryParam) return
+    const key = `${gameId}:${urlQueryParam}`
+    if (consumedUrlQueryRef.current === key) return
+    consumedUrlQueryRef.current = key
+    setQueryInput(urlQueryParam)
+    void runSearch({ queryOverride: urlQueryParam })
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('q')
+        return next
+      },
+      { replace: true },
+    )
+  }, [game, gameId, runSearch, setSearchParams, urlQueryParam])
 
   // Auto-refresh active search results when a full-DB reindex completes (async only, no sync setState).
   const prevReindexNonceRef = useRef(reindexCompletedNonce)

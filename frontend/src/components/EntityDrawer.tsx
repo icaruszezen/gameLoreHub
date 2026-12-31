@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router'
 import {
   Alert,
   App as AntdApp,
@@ -14,7 +15,7 @@ import {
   Tag,
   Typography,
 } from 'antd'
-import { ArrowLeft, RotateCcw, Save, Trash2 } from 'lucide-react'
+import { ArrowLeft, ExternalLink, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { ApiError } from '../api/client'
 import {
   createEntity,
@@ -26,6 +27,7 @@ import {
   type EntityListItem,
   type EntityType,
 } from '../api/entities'
+import { buildCharacterDetailPath } from '../navigation/gameModules'
 import { EntityAssetsPanel } from './EntityAssetsPanel'
 import { EntityTypeIcon } from './EntityCover'
 import { EntityExtraEditor } from './EntityExtraEditor'
@@ -721,6 +723,7 @@ export function EntityDrawer({
   onNavigateBack,
   onRequestDelete,
 }: EntityDrawerProps) {
+  const navigate = useNavigate()
   const { modal } = AntdApp.useApp()
   const [isDirty, setIsDirty] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -859,9 +862,31 @@ export function EntityDrawer({
       </div>
     )
 
+  const handleOpenCharacterDetailPage = () => {
+    if (!currentSummaryItem || currentSummaryItem.type !== 'character') return
+    const targetId = currentSummaryItem.id
+    confirmDiscardIfDirty(() => {
+      setActiveDetail(null)
+      onClose()
+      navigate(buildCharacterDetailPath(gameId, targetId))
+    })
+  }
+
+  const drawerExtra =
+    mode === 'edit' && currentSummaryItem?.type === 'character' ? (
+      <Button
+        size="small"
+        icon={<ExternalLink size={13} strokeWidth={1.75} />}
+        onClick={handleOpenCharacterDetailPage}
+      >
+        打开角色详情页
+      </Button>
+    ) : null
+
   return (
     <Drawer
       title={drawerTitle}
+      extra={drawerExtra}
       open={open}
       size={mode === 'create' ? 560 : 860}
       destroyOnHidden

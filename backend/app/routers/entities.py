@@ -13,6 +13,7 @@ from app.schemas.entities import (
     EntityDetailResponse,
     EntityListResponse,
     EntityRelationResponse,
+    EntitySortBy,
     EntityType,
     EntityUpdateRequest,
     RelationBatchUpsertRequest,
@@ -43,6 +44,7 @@ async def list_entities(
     faction: Annotated[str | None, Query(max_length=120)] = None,
     folder_path: Annotated[str | None, Query(alias="folderPath", max_length=300)] = None,
     recursive: Annotated[bool, Query()] = True,
+    sort: Annotated[EntitySortBy, Query()] = "updated_desc",
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(alias="pageSize", ge=1, le=500)] = 50,
 ) -> EntityListResponse:
@@ -54,6 +56,7 @@ async def list_entities(
         faction=faction,
         folder_path=folder_path,
         recursive=recursive,
+        sort=sort,
         page=page,
         page_size=page_size,
     )

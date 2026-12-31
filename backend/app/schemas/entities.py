@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.schemas.folders import FolderTreeNodeResponse, normalize_folder_path
 
 EntityType = Literal["character", "scene", "prop", "faction", "concept"]
+EntitySortBy = Literal["updated_desc", "name_asc", "assets_desc"]
 RelationDirection = Literal["outgoing", "incoming"]
 AssetRole = Literal[
     "default_portrait",

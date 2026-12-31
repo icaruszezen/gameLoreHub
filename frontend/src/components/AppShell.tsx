@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router'
 import {
   App as AntdApp,
@@ -15,6 +15,7 @@ import {
   BookOpen,
   FileText,
   Image as ImageIcon,
+  Layers,
   LayoutGrid,
   Moon,
   PanelLeftClose,
@@ -22,13 +23,17 @@ import {
   Search,
   SlidersHorizontal,
   Sun,
-  Users,
+  UserRound,
 } from 'lucide-react'
 import { GlobalReindexBanner } from './GlobalReindexBanner'
 import { useGames } from '../context/gamesContext'
-import { useHeaderActionsValue } from '../context/headerActionsContext'
+import {
+  useHeaderActionsValue,
+  useHeaderBreadcrumbTailValue,
+} from '../context/headerActionsContext'
 import { useThemeMode } from '../context/themeContext'
 import {
+  buildCharactersListPath,
   GAME_MODULE_MAP,
   parseRouteContext,
   type GameModuleKey,
@@ -54,6 +59,7 @@ export function AppShell() {
   const { isDark, toggleTheme } = useThemeMode()
   const { games, loading: gamesLoading, lastActiveGameId, rememberGame } = useGames()
   const headerActions = useHeaderActionsValue()
+  const breadcrumbTail = useHeaderBreadcrumbTailValue()
 
   const [collapsed, setCollapsed] = useState<boolean>(() => readStoredCollapsed())
 
@@ -97,7 +103,7 @@ export function AppShell() {
 
   const handleSwitchGame = (nextGameId: string) => {
     rememberGame(nextGameId)
-    const targetModule: GameModuleKey = routeCtx.moduleKey ?? 'entities'
+    const targetModule: GameModuleKey = routeCtx.moduleKey ?? 'characters'
     navigate(`/games/${encodeURIComponent(nextGameId)}/${targetModule}`)
   }
 
@@ -124,8 +130,13 @@ export function AppShell() {
   const menuItems: MenuProps['items'] = useMemo(
     () => [
       {
+        key: 'characters',
+        icon: <UserRound size={16} strokeWidth={1.75} />,
+        label: '人物角色',
+      },
+      {
         key: 'entities',
-        icon: <Users size={16} strokeWidth={1.75} />,
+        icon: <Layers size={16} strokeWidth={1.75} />,
         label: '实体库',
       },
       {
@@ -183,26 +194,37 @@ export function AppShell() {
           : '未找到项目'
       const moduleLabel = routeCtx.moduleKey
         ? GAME_MODULE_MAP[routeCtx.moduleKey].label
-        : '实体库'
-      return [
+        : '人物角色'
+
+      const items: Array<{ title: ReactNode }> = [
         { title: <Link to="/">游戏项目大厅</Link> },
         {
           title: currentRouteGame ? (
-            <Link to={`/games/${encodeURIComponent(currentRouteGame.id)}/entities`}>
-              {gameLabel}
-            </Link>
+            <Link to={buildCharactersListPath(currentRouteGame.id)}>{gameLabel}</Link>
           ) : (
             gameLabel
           ),
         },
-        { title: moduleLabel },
       ]
+
+      if (routeCtx.moduleKey === 'characters' && routeCtx.characterId && currentRouteGame) {
+        items.push({
+          title: (
+            <Link to={buildCharactersListPath(currentRouteGame.id)}>{moduleLabel}</Link>
+          ),
+        })
+        items.push({ title: breadcrumbTail || '角色详情' })
+      } else {
+        items.push({ title: moduleLabel })
+      }
+
+      return items
     }
     return [
       { title: <Link to="/">游戏项目大厅</Link> },
       { title: '页面未找到' },
     ]
-  }, [routeCtx, currentRouteGame, gamesLoading])
+  }, [routeCtx, currentRouteGame, gamesLoading, breadcrumbTail])
 
   const isHomeActive = routeCtx.section === 'home'
   const isSettingsActive = routeCtx.section === 'settings'

@@ -15,7 +15,7 @@
 - `GET /api/v1/games/{gameId}`、`PATCH /api/v1/games/{gameId}`、`DELETE /api/v1/games/{gameId}`
 
 ### 实体与关系网
-- `GET /api/v1/games/{gameId}/entities`（支持 `type`、`q`、`faction`、`folderPath`、`recursive`、`page`、`pageSize` 筛选分页，返回目录树 `folders`/`folderCounts`、封面缩略图、`refUri` 与绑定素材计数）
+- `GET /api/v1/games/{gameId}/entities`（支持 `type`、`q`、`faction`、`folderPath`、`recursive`、`sort`（`updated_desc` | `name_asc` | `assets_desc`）、`page`、`pageSize` 筛选排序分页，返回目录树 `folders`/`folderCounts`、封面缩略图、`refUri` 与绑定素材计数）
 - `POST /api/v1/games/{gameId}/entities`
 - `POST /api/v1/games/{gameId}/entities/batch-upsert`（单次最多 500 条实体批量幂等 Upsert，按 `id` 或 `(type, name)` 匹配，支持 `mergeAliases`/`mergeExtra`）
 - `GET /api/v1/games/{gameId}/entities/{entityId}`（返回完整设定 + 关系网 + 关联图片列表）

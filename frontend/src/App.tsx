@@ -8,6 +8,8 @@ import { ReindexProvider } from './context/ReindexProvider'
 import { ThemeProvider } from './context/ThemeProvider'
 import { useThemeMode } from './context/themeContext'
 import { AssetsPage } from './pages/AssetsPage'
+import { CharacterDetailPage } from './pages/CharacterDetailPage'
+import { CharactersPage } from './pages/CharactersPage'
 import { EntitiesPage } from './pages/EntitiesPage'
 import { HomePage } from './pages/HomePage'
 import { KnowledgePage } from './pages/KnowledgePage'
@@ -21,7 +23,7 @@ function GameDefaultRedirect() {
   if (!gameId) {
     return <Navigate to="/" replace />
   }
-  return <Navigate to={`/games/${encodeURIComponent(gameId)}/entities`} replace />
+  return <Navigate to={`/games/${encodeURIComponent(gameId)}/characters`} replace />
 }
 
 function ThemedAppRoot() {
@@ -39,6 +41,14 @@ function ThemedAppRoot() {
                     <Route path="/" element={<HomePage />} />
                     <Route path="/settings" element={<SettingsPage />} />
                     <Route path="/games/:gameId" element={<GameDefaultRedirect />} />
+                    <Route
+                      path="/games/:gameId/characters"
+                      element={<CharactersPage />}
+                    />
+                    <Route
+                      path="/games/:gameId/characters/:entityId"
+                      element={<CharacterDetailPage />}
+                    />
                     <Route
                       path="/games/:gameId/entities"
                       element={<EntitiesPage />}

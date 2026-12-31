@@ -57,6 +57,7 @@ import {
 } from '../api/entities'
 import { EntityAvatarThumb } from './EntityCover'
 import { useGames } from '../context/gamesContext'
+import { buildEntityTargetPath } from '../navigation/gameModules'
 
 const { Text } = Typography
 
@@ -94,6 +95,7 @@ interface AssetDrawerBodyProps {
   onTitleChange: (title: string) => void
   onMutated: () => Promise<void> | void
   onDeleted: (deletedId: string) => Promise<void> | void
+  onRequestNavigateEntity: (entityId: string, entityType: AssetEntityBindingItem['entity']['type']) => void
   saveRef: React.MutableRefObject<(() => Promise<void>) | null>
   deleteRef: React.MutableRefObject<(() => void) | null>
 }
@@ -109,6 +111,7 @@ function AssetDrawerBody({
   onTitleChange,
   onMutated,
   onDeleted,
+  onRequestNavigateEntity,
   saveRef,
   deleteRef,
 }: AssetDrawerBodyProps) {
@@ -874,9 +877,7 @@ function AssetDrawerBody({
                         type="button"
                         className="glh-relation-entity-link"
                         onClick={() =>
-                          navigate(
-                            `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(binding.entityId)}`,
-                          )
+                          onRequestNavigateEntity(binding.entityId, binding.entity.type)
                         }
                       >
                         <EntityAvatarThumb
@@ -1157,6 +1158,7 @@ export function AssetDetailDrawer({
   onMutated,
   onDeleted,
 }: AssetDetailDrawerProps) {
+  const navigate = useNavigate()
   const { modal } = AntdApp.useApp()
   const [isDirty, setIsDirty] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -1164,24 +1166,41 @@ export function AssetDetailDrawer({
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const deleteRef = useRef<(() => void) | null>(null)
 
+  const confirmDiscardIfDirty = useCallback(
+    (action: () => void) => {
+      if (busy) return
+      if (!isDirty) {
+        action()
+        return
+      }
+      modal.confirm({
+        title: '放弃未保存的更改？',
+        content: '素材名称、标签或画面描述尚有未保存修改，继续操作将丢失这些更改。',
+        okText: '放弃更改',
+        cancelText: '继续编辑',
+        okButtonProps: { danger: true },
+        onOk: () => {
+          setIsDirty(false)
+          action()
+        },
+      })
+    },
+    [busy, isDirty, modal],
+  )
+
   const handleCloseAttempt = useCallback(() => {
-    if (busy) return
-    if (!isDirty) {
-      onClose()
-      return
-    }
-    modal.confirm({
-      title: '放弃未保存的更改？',
-      content: '素材名称、标签或画面描述尚有未保存修改，关闭将丢失这些更改。',
-      okText: '放弃更改',
-      cancelText: '继续编辑',
-      okButtonProps: { danger: true },
-      onOk: () => {
-        setIsDirty(false)
+    confirmDiscardIfDirty(onClose)
+  }, [confirmDiscardIfDirty, onClose])
+
+  const handleNavigateEntity = useCallback(
+    (targetEntityId: string, targetType: AssetEntityBindingItem['entity']['type']) => {
+      confirmDiscardIfDirty(() => {
         onClose()
-      },
-    })
-  }, [busy, isDirty, modal, onClose])
+        navigate(buildEntityTargetPath(gameId, targetEntityId, targetType))
+      })
+    },
+    [confirmDiscardIfDirty, gameId, navigate, onClose],
+  )
 
   return (
     <Drawer
@@ -1238,6 +1257,7 @@ export function AssetDetailDrawer({
           onTitleChange={setDrawerTitle}
           onMutated={onMutated}
           onDeleted={onDeleted}
+          onRequestNavigateEntity={handleNavigateEntity}
           saveRef={saveRef}
           deleteRef={deleteRef}
         />

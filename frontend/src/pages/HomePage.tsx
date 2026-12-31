@@ -106,7 +106,7 @@ export function HomePage() {
 
   const handleOpenGame = (game: GameItem) => {
     rememberGame(game.id)
-    navigate(`/games/${encodeURIComponent(game.id)}/entities`)
+    navigate(`/games/${encodeURIComponent(game.id)}/characters`)
   }
 
   const handleCreate = async (payload: GameCreatePayload): Promise<GameItem> => {

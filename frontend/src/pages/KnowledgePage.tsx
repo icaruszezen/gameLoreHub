@@ -83,6 +83,7 @@ import { LoreContentRenderer } from '../components/LoreContentRenderer'
 import { LoreSearchDrawer } from '../components/LoreSearchDrawer'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
+import { buildEntityTargetPath } from '../navigation/gameModules'
 import { useReindex } from '../context/reindexContext'
 
 const { Title, Text } = Typography
@@ -1060,11 +1061,10 @@ export function KnowledgePage() {
             gameId={gameId}
             content={chunk.content}
             entityNameMap={new Map(entities.map((e) => [e.id, e.name]))}
-            onOpenEntity={(eid) =>
-              navigate(
-                `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(eid)}`,
-              )
-            }
+            onOpenEntity={(eid) => {
+              const target = entityMap.get(eid)
+              navigate(buildEntityTargetPath(gameId, eid, target?.type ?? null))
+            }}
             onOpenAsset={(aid) =>
               navigate(
                 `/games/${encodeURIComponent(gameId)}/assets?assetId=${encodeURIComponent(aid)}`,
@@ -1093,9 +1093,7 @@ export function KnowledgePage() {
                     }}
                     onClick={() => {
                       if (entity) {
-                        navigate(
-                          `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(eid)}`,
-                        )
+                        navigate(buildEntityTargetPath(gameId, eid, entity.type))
                       }
                     }}
                   >

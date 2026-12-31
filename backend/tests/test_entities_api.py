@@ -546,3 +546,89 @@ def test_entity_cover_fallback_and_bound_assets_contract(tmp_path: Path) -> None
         ).json()
         assert cleared["coverAssetId"] is None
         assert cleared["effectiveCoverAssetId"] == asset_portrait_id
+
+
+def test_entities_list_sorting_modes(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        game_id = _create_game(client, "排序测试游戏")["id"]
+
+        char_c = client.post(
+            f"/api/v1/games/{game_id}/entities",
+            json={"type": "character", "name": "Charlie"},
+        ).json()
+        char_a = client.post(
+            f"/api/v1/games/{game_id}/entities",
+            json={"type": "character", "name": "Alice"},
+        ).json()
+        char_b = client.post(
+            f"/api/v1/games/{game_id}/entities",
+            json={"type": "character", "name": "Bob"},
+        ).json()
+
+        # Bind 2 assets to Alice, 1 asset to Charlie, 0 to Bob.
+        db_path = settings.data_dir / "games" / game_id / "knowledge.db"
+        now = utc_now_iso()
+        conn = sqlite3.connect(db_path)
+        try:
+            for idx, target_id in enumerate([char_a["id"], char_a["id"], char_c["id"]]):
+                aid = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO assets (
+                        id, original_name, storage_name, thumb_name, mime_type,
+                        file_size, width, height, sha256, tags_json, vlm_caption,
+                        vlm_status, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 'image/png', 100, 100, 100, ?, '[]', '', 'none', ?, ?)
+                    """,
+                    (aid, f"img_{idx}.png", f"{aid}.png", f"{aid}.webp", f"sha-{idx}", now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO asset_entities (
+                        asset_id, entity_id, asset_role, note, sort_order, created_at
+                    )
+                    VALUES (?, ?, 'default_portrait', '', 0, ?)
+                    """,
+                    (aid, target_id, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        by_name = client.get(
+            f"/api/v1/games/{game_id}/entities",
+            params={"type": "character", "sort": "name_asc"},
+        )
+        assert by_name.status_code == 200
+        assert [item["name"] for item in by_name.json()["items"]] == [
+            "Alice",
+            "Bob",
+            "Charlie",
+        ]
+
+        by_assets = client.get(
+            f"/api/v1/games/{game_id}/entities",
+            params={"type": "character", "sort": "assets_desc"},
+        )
+        assert by_assets.status_code == 200
+        assert [item["name"] for item in by_assets.json()["items"]] == [
+            "Alice",
+            "Charlie",
+            "Bob",
+        ]
+
+        # Touch Bob so updated_desc puts Bob first.
+        client.patch(
+            f"/api/v1/games/{game_id}/entities/{char_b['id']}",
+            json={"summary": "latest"},
+        )
+        by_updated = client.get(
+            f"/api/v1/games/{game_id}/entities",
+            params={"type": "character", "sort": "updated_desc"},
+        )
+        assert by_updated.status_code == 200
+        assert by_updated.json()["items"][0]["name"] == "Bob"

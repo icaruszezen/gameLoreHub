@@ -50,6 +50,7 @@ import { EntityDeleteModal } from '../components/EntityDeleteModal'
 import { EntityDrawer } from '../components/EntityDrawer'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
+import { buildCharacterDetailPath } from '../navigation/gameModules'
 
 const { Title, Text } = Typography
 
@@ -313,6 +314,17 @@ export function EntitiesPage() {
     [updateUrlParams],
   )
 
+  const openEntityTarget = useCallback(
+    (entity: Pick<EntityListItem, 'id' | 'type'>) => {
+      if (entity.type === 'character' && gameId) {
+        navigate(buildCharacterDetailPath(gameId, entity.id))
+        return
+      }
+      openEditDrawer(entity.id)
+    },
+    [gameId, navigate, openEditDrawer],
+  )
+
   const handleCloseDrawer = useCallback(() => {
     setCreateDrawerOpen(false)
     setPrefetchedDetail(null)
@@ -324,6 +336,11 @@ export function EntitiesPage() {
 
   const handleNavigateRelationEntity = useCallback(
     (nextEntityId: string) => {
+      const target = allEntities.find((item) => item.id === nextEntityId)
+      if (target?.type === 'character' && gameId) {
+        navigate(buildCharacterDetailPath(gameId, nextEntityId))
+        return
+      }
       if (urlEntityId && urlEntityId !== nextEntityId) {
         setNavHistory((prev) => [...prev, urlEntityId])
       }
@@ -331,7 +348,7 @@ export function EntitiesPage() {
       setCreateDrawerOpen(false)
       updateUrlParams((next) => next.set('entityId', nextEntityId), false)
     },
-    [updateUrlParams, urlEntityId],
+    [allEntities, gameId, navigate, updateUrlParams, urlEntityId],
   )
 
   const handleNavigateBack = useCallback(() => {
@@ -813,11 +830,11 @@ export function EntitiesPage() {
                       className="glh-game-card-clickable"
                       role="button"
                       tabIndex={0}
-                      onClick={() => openEditDrawer(entity.id)}
+                      onClick={() => openEntityTarget(entity)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault()
-                          openEditDrawer(entity.id)
+                          openEntityTarget(entity)
                         }
                       }}
                     >
@@ -839,7 +856,7 @@ export function EntitiesPage() {
                       flexDirection: 'column',
                       flex: 1,
                     }}
-                    onClick={() => openEditDrawer(entity.id)}
+                    onClick={() => openEntityTarget(entity)}
                   >
                     <Tooltip title={entity.name}>
                       <Title level={5} ellipsis style={{ margin: 0 }}>
@@ -969,7 +986,7 @@ export function EntitiesPage() {
               },
             }}
             onRow={(record) => ({
-              onClick: () => openEditDrawer(record.id),
+              onClick: () => openEntityTarget(record),
               style: { cursor: 'pointer' },
             })}
           />

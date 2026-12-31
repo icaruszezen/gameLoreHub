@@ -3,6 +3,7 @@ import type { FolderTreeNode } from './documents'
 import type { DeleteResultResponse } from './games'
 
 export type EntityType = 'character' | 'scene' | 'prop' | 'faction' | 'concept'
+export type EntitySortBy = 'updated_desc' | 'name_asc' | 'assets_desc'
 export type RelationDirection = 'outgoing' | 'incoming'
 export type AssetRole =
   | 'default_portrait'
@@ -139,6 +140,7 @@ export interface EntityListQuery {
   faction?: string | null
   folderPath?: string | null
   recursive?: boolean
+  sort?: EntitySortBy
   page?: number
   pageSize?: number
 }
@@ -319,6 +321,9 @@ export function listEntities(
   }
   if (query?.recursive !== undefined) {
     params.set('recursive', String(query.recursive))
+  }
+  if (query?.sort && query.sort !== 'updated_desc') {
+    params.set('sort', query.sort)
   }
   if (query?.page && query.page > 1) {
     params.set('page', String(query.page))

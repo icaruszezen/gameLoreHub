@@ -1,4 +1,11 @@
-export type GameModuleKey = 'entities' | 'knowledge' | 'assets' | 'search'
+import type { EntityType } from '../api/entities'
+
+export type GameModuleKey =
+  | 'characters'
+  | 'entities'
+  | 'knowledge'
+  | 'assets'
+  | 'search'
 
 export interface GameModuleMeta {
   key: GameModuleKey
@@ -10,13 +17,24 @@ export interface GameModuleMeta {
 
 export const GAME_MODULES: readonly GameModuleMeta[] = [
   {
+    key: 'characters',
+    label: '人物角色',
+    milestone: '角色画册与档案',
+    summary: '以画册卡片浏览游戏内全部人物角色，点击进入独立角色详情页优雅阅读档案设定、关系网、多列瀑布流视觉素材与相关剧情文档。',
+    capabilities: [
+      '竖版人物画册卡片与列表双视图切换，支持按势力、目录、关键词筛选与多维度排序',
+      '独立角色详情页：顶部完整主立绘档案头，下方分区展陈角色档案、瀑布流素材墙与关联剧情',
+      '默认纯净阅读体验，按需打开专注资料抽屉编辑，关系与素材支持页内直接轻量维护',
+    ],
+  },
+  {
     key: 'entities',
     label: '实体库',
     milestone: 'P1 阶段（Task 4）',
-    summary: '结构化管理当前游戏的角色、场景、道具、势力与核心概念卡片，维护人物性格口癖、稳定视觉锚点与实体关系网。',
+    summary: '全量结构化索引当前游戏的角色、场景、道具、势力与核心概念卡片，维护人物性格口癖、稳定视觉锚点与实体关系网。',
     capabilities: [
       '按角色 / 场景 / 道具 / 势力 / 概念分组浏览，支持画廊与列表双视图',
-      '右侧宽抽屉不跳页编辑基础设定、视觉锚点与有向人物关系网',
+      '点击角色直达角色详情页，非角色实体支持右侧宽抽屉不跳页编辑设定与关系网',
       '抽屉内直接拖图上传并绑定立绘、三视图与用途标签',
     ],
   },
@@ -56,14 +74,16 @@ export const GAME_MODULES: readonly GameModuleMeta[] = [
 ] as const
 
 export const GAME_MODULE_MAP: Record<GameModuleKey, GameModuleMeta> = {
-  entities: GAME_MODULES[0],
-  knowledge: GAME_MODULES[1],
-  assets: GAME_MODULES[2],
-  search: GAME_MODULES[3],
+  characters: GAME_MODULES[0],
+  entities: GAME_MODULES[1],
+  knowledge: GAME_MODULES[2],
+  assets: GAME_MODULES[3],
+  search: GAME_MODULES[4],
 }
 
 export function isGameModuleKey(value: string | undefined): value is GameModuleKey {
   return (
+    value === 'characters' ||
     value === 'entities' ||
     value === 'knowledge' ||
     value === 'assets' ||
@@ -71,36 +91,67 @@ export function isGameModuleKey(value: string | undefined): value is GameModuleK
   )
 }
 
+export function buildCharactersListPath(gameId: string): string {
+  return `/games/${encodeURIComponent(gameId)}/characters`
+}
+
+export function buildCharacterDetailPath(gameId: string, entityId: string): string {
+  return `/games/${encodeURIComponent(gameId)}/characters/${encodeURIComponent(entityId)}`
+}
+
+export function buildEntityDrawerPath(gameId: string, entityId: string): string {
+  return `/games/${encodeURIComponent(gameId)}/entities?entityId=${encodeURIComponent(entityId)}`
+}
+
+export function buildEntityTargetPath(
+  gameId: string,
+  entityId: string,
+  entityType?: EntityType | null,
+): string {
+  if (entityType === 'character') {
+    return buildCharacterDetailPath(gameId, entityId)
+  }
+  return buildEntityDrawerPath(gameId, entityId)
+}
+
 export interface ParsedRouteContext {
   section: 'home' | 'settings' | 'game' | 'other'
   routeGameId: string | null
   moduleKey: GameModuleKey | null
+  characterId: string | null
+}
+
+function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
 }
 
 export function parseRouteContext(pathname: string): ParsedRouteContext {
   if (pathname === '/' || pathname === '') {
-    return { section: 'home', routeGameId: null, moduleKey: null }
+    return { section: 'home', routeGameId: null, moduleKey: null, characterId: null }
   }
   if (pathname === '/settings' || pathname.startsWith('/settings/')) {
-    return { section: 'settings', routeGameId: null, moduleKey: null }
+    return { section: 'settings', routeGameId: null, moduleKey: null, characterId: null }
   }
 
-  const match = /^\/games\/([^/]+)(?:\/([^/]+))?/.exec(pathname)
+  const match = /^\/games\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?/.exec(pathname)
   if (match) {
-    const rawId = match[1]
+    const decodedId = safeDecode(match[1])
     const rawModule = match[2]
-    let decodedId: string
-    try {
-      decodedId = decodeURIComponent(rawId)
-    } catch {
-      decodedId = rawId
-    }
+    const rawSubId = match[3]
+    const moduleKey = isGameModuleKey(rawModule) ? rawModule : null
+    const characterId =
+      moduleKey === 'characters' && rawSubId ? safeDecode(rawSubId) : null
     return {
       section: 'game',
       routeGameId: decodedId,
-      moduleKey: isGameModuleKey(rawModule) ? rawModule : null,
+      moduleKey,
+      characterId,
     }
   }
 
-  return { section: 'other', routeGameId: null, moduleKey: null }
+  return { section: 'other', routeGameId: null, moduleKey: null, characterId: null }
 }

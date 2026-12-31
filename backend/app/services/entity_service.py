@@ -24,6 +24,7 @@ from app.schemas.entities import (
     EntityListResponse,
     EntityRelationDetailItem,
     EntityRelationResponse,
+    EntitySortBy,
     EntitySummaryResponse,
     EntityType,
     EntityUpdateRequest,
@@ -135,6 +136,7 @@ class EntityService:
         faction: str | None = None,
         folder_path: str | None = None,
         recursive: bool = True,
+        sort: EntitySortBy = "updated_desc",
         page: int = 1,
         page_size: int = 50,
     ) -> EntityListResponse:
@@ -158,6 +160,7 @@ class EntityService:
                 faction=cleaned_faction,
                 folder_path=normalized_folder,
                 recursive=recursive,
+                sort=sort,
                 page=page,
                 page_size=page_size,
             )
@@ -1344,6 +1347,7 @@ class EntityService:
         faction: str | None,
         folder_path: str | None,
         recursive: bool,
+        sort: EntitySortBy,
         page: int,
         page_size: int,
     ) -> EntityListResponse:
@@ -1433,6 +1437,23 @@ class EntityService:
                 if not any(query_lower in text.casefold() for text in haystacks if text):
                     continue
             matched_rows.append((row, aliases))
+
+        if sort == "name_asc":
+            matched_rows.sort(
+                key=lambda pair: (
+                    str(pair[0]["name"]).casefold(),
+                    str(pair[0]["name"]),
+                    str(pair[0]["id"]),
+                )
+            )
+        elif sort == "assets_desc":
+            matched_rows.sort(
+                key=lambda pair: (
+                    -asset_counts.get(str(pair[0]["id"]), 0),
+                    str(pair[0]["name"]).casefold(),
+                    str(pair[0]["id"]),
+                )
+            )
 
         total = len(matched_rows)
         start = (page - 1) * page_size
