@@ -797,7 +797,7 @@ export function SearchPage() {
 
               <div className="glh-sp-param-item">
                 <Text type="secondary" className="glh-sp-param-label">
-                  Rerank 精排开关（剧情栏）
+                  Rerank 精排开关（剧情 / 多模态视觉）
                 </Text>
                 <Select<RerankOverride>
                   value={rerankMode}
@@ -1060,7 +1060,12 @@ export function SearchPage() {
             ) : null}
             {response.meta.usedRerank ? (
               <Tag color="processing" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
-                已精排 Rerank
+                {response.mode === 'assets' ? '图文精排 Rerank' : '剧情精排 Rerank'}
+              </Tag>
+            ) : null}
+            {response.meta.usedAssetRerank && response.mode !== 'assets' ? (
+              <Tag color="processing" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                视觉多模态精排
               </Tag>
             ) : null}
             {response.meta.usedAssetVector ? (

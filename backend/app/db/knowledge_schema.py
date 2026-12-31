@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from typing import Literal
 
 from app.errors import BadRequestError
+from app.schemas.games import IndexMismatchReason
+from app.schemas.settings import EmbeddingProtocol
 
 KNOWLEDGE_SCHEMA_VERSION = "2"
 MAX_EMBEDDING_DIM = 65536
+DEFAULT_LEGACY_EMBEDDING_PROTOCOL: EmbeddingProtocol = "openai_compatible"
+
+EMBEDDING_PROTOCOL_LABELS: dict[EmbeddingProtocol, str] = {
+    "openai_compatible": "OpenAI 兼容纯文本",
+    "vllm_multimodal": "vLLM 多模态（messages）",
+}
 
 KNOWLEDGE_BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -176,8 +185,94 @@ class KnowledgeStats:
     asset_count: int = 0
     schema_version: str | None = None
     embedding_model: str | None = None
+    embedding_protocol: EmbeddingProtocol | None = None
     embedding_dim: int | None = None
     vector_tables_ready: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class VectorIndexEvaluation:
+    """Canonical vector space consistency assessment comparing game meta vs global settings."""
+
+    index_status: Literal["ready", "uninitialized", "dim_mismatch"]
+    mismatch_reason: IndexMismatchReason | None = None
+    mismatch_message: str | None = None
+    effective_game_protocol: EmbeddingProtocol | None = None
+
+
+def normalize_embedding_protocol(value: str | None) -> EmbeddingProtocol | None:
+    """Normalize a stored protocol string to a valid EmbeddingProtocol or None."""
+    if value in ("openai_compatible", "vllm_multimodal"):
+        return value
+    return None
+
+
+def evaluate_vector_index_status(
+    stats: KnowledgeStats,
+    *,
+    global_dim: int | None,
+    global_model: str | None = None,
+    global_protocol: EmbeddingProtocol | None = None,
+) -> VectorIndexEvaluation:
+    """Check whether a game's vector index matches global Embedding (dim, protocol, model)."""
+    if stats.embedding_dim is None or not stats.vector_tables_ready:
+        return VectorIndexEvaluation(
+            index_status="uninitialized",
+            mismatch_reason=None,
+            mismatch_message=None,
+            effective_game_protocol=stats.embedding_protocol,
+        )
+
+    effective_game_protocol: EmbeddingProtocol = (
+        stats.embedding_protocol or DEFAULT_LEGACY_EMBEDDING_PROTOCOL
+    )
+
+    if global_dim is not None and stats.embedding_dim != global_dim:
+        return VectorIndexEvaluation(
+            index_status="dim_mismatch",
+            mismatch_reason="dim",
+            mismatch_message=(
+                f"当前游戏向量索引维度（{stats.embedding_dim}）与全局 Embedding 配置维度"
+                f"（{global_dim}）不一致，请先点击「一键重建向量索引」"
+            ),
+            effective_game_protocol=effective_game_protocol,
+        )
+
+    cleaned_global_model = (global_model or "").strip()
+    if cleaned_global_model:
+        if global_protocol is not None and effective_game_protocol != global_protocol:
+            game_proto_label = EMBEDDING_PROTOCOL_LABELS[effective_game_protocol]
+            global_proto_label = EMBEDDING_PROTOCOL_LABELS[global_protocol]
+            return VectorIndexEvaluation(
+                index_status="dim_mismatch",
+                mismatch_reason="protocol",
+                mismatch_message=(
+                    f"当前游戏向量索引协议（{game_proto_label}）与全局 Embedding 配置协议"
+                    f"（{global_proto_label}）不一致，禁止混写不同向量空间，"
+                    "请先点击「一键重建向量索引」"
+                ),
+                effective_game_protocol=effective_game_protocol,
+            )
+
+        cleaned_game_model = (stats.embedding_model or "").strip()
+        if cleaned_game_model and cleaned_game_model != cleaned_global_model:
+            return VectorIndexEvaluation(
+                index_status="dim_mismatch",
+                mismatch_reason="model",
+                mismatch_message=(
+                    f"当前游戏向量索引模型（{cleaned_game_model}）与全局 Embedding 配置模型"
+                    f"（{cleaned_global_model}）不一致，禁止混写不同向量空间，"
+                    "请先点击「一键重建向量索引」"
+                ),
+                effective_game_protocol=effective_game_protocol,
+            )
+
+    return VectorIndexEvaluation(
+        index_status="ready",
+        mismatch_reason=None,
+        mismatch_message=None,
+        effective_game_protocol=effective_game_protocol,
+    )
 
 
 def _validate_embedding_dim(embedding_dim: int) -> int:
@@ -207,6 +302,7 @@ def ensure_vector_tables_sync(
     *,
     embedding_dim: int,
     embedding_model: str | None = None,
+    embedding_protocol: EmbeddingProtocol | None = None,
 ) -> None:
     """Create sqlite-vec virtual tables for chunks and assets if absent, and record metadata."""
     dim = _validate_embedding_dim(embedding_dim)
@@ -229,6 +325,8 @@ def ensure_vector_tables_sync(
     set_meta_sync(conn, "embedding_dim", str(dim))
     if embedding_model:
         set_meta_sync(conn, "embedding_model", embedding_model)
+    if embedding_protocol is not None:
+        set_meta_sync(conn, "embedding_protocol", embedding_protocol)
 
 
 def recreate_vector_tables_sync(
@@ -236,12 +334,18 @@ def recreate_vector_tables_sync(
     *,
     embedding_dim: int,
     embedding_model: str | None = None,
+    embedding_protocol: EmbeddingProtocol | None = None,
 ) -> None:
-    """Drop and recreate sqlite-vec virtual tables when rebuilding after dimension change."""
+    """Drop and recreate sqlite-vec virtual tables when rebuilding after vector space change."""
     dim = _validate_embedding_dim(embedding_dim)
     conn.execute("DROP TABLE IF EXISTS chunks_vec;")
     conn.execute("DROP TABLE IF EXISTS assets_vec;")
-    ensure_vector_tables_sync(conn, embedding_dim=dim, embedding_model=embedding_model)
+    ensure_vector_tables_sync(
+        conn,
+        embedding_dim=dim,
+        embedding_model=embedding_model,
+        embedding_protocol=embedding_protocol or DEFAULT_LEGACY_EMBEDDING_PROTOCOL,
+    )
 
 
 def _table_columns_sync(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -319,6 +423,7 @@ def init_knowledge_schema_sync(
     game_name: str,
     embedding_model: str | None = None,
     embedding_dim: int | None = None,
+    embedding_protocol: EmbeddingProtocol | None = None,
 ) -> None:
     """Initialize all core relational tables, FTS5 table, metadata, and optional vec0 tables."""
     conn.executescript(KNOWLEDGE_BASE_SCHEMA_SQL)
@@ -330,6 +435,7 @@ def init_knowledge_schema_sync(
             conn,
             embedding_dim=embedding_dim,
             embedding_model=embedding_model,
+            embedding_protocol=embedding_protocol or DEFAULT_LEGACY_EMBEDDING_PROTOCOL,
         )
 
 
@@ -358,6 +464,14 @@ def read_knowledge_stats_sync(conn: sqlite3.Connection) -> KnowledgeStats:
         ).fetchall()
     }
 
+    vector_tables_ready = "chunks_vec" in vec_tables and "assets_vec" in vec_tables
+    stored_protocol = normalize_embedding_protocol(meta.get("embedding_protocol"))
+    effective_protocol = (
+        stored_protocol
+        if stored_protocol is not None
+        else (DEFAULT_LEGACY_EMBEDDING_PROTOCOL if vector_tables_ready else None)
+    )
+
     return KnowledgeStats(
         entity_count=entity_count,
         document_count=document_count,
@@ -365,6 +479,7 @@ def read_knowledge_stats_sync(conn: sqlite3.Connection) -> KnowledgeStats:
         asset_count=asset_count,
         schema_version=meta.get("schema_version"),
         embedding_model=meta.get("embedding_model") or None,
+        embedding_protocol=effective_protocol,
         embedding_dim=embedding_dim,
-        vector_tables_ready=("chunks_vec" in vec_tables and "assets_vec" in vec_tables),
+        vector_tables_ready=vector_tables_ready,
     )

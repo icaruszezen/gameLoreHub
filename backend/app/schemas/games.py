@@ -7,7 +7,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.settings import EmbeddingProtocol
+
 IndexStatus = Literal["ready", "uninitialized", "dim_mismatch", "missing"]
+IndexMismatchReason = Literal["dim", "model", "protocol"]
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 
@@ -111,9 +114,13 @@ class GameStatsResponse(BaseModel):
     assetCount: int = 0
     storageReady: bool = True
     indexStatus: IndexStatus = "uninitialized"
+    indexMismatchReason: IndexMismatchReason | None = None
     embeddingModel: str | None = None
+    embeddingProtocol: EmbeddingProtocol | None = None
     embeddingDim: int | None = None
     globalEmbeddingDim: int | None = None
+    globalEmbeddingModel: str | None = None
+    globalEmbeddingProtocol: EmbeddingProtocol | None = None
 
 
 class GameResponse(BaseModel):

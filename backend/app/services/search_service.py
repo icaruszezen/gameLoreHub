@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -23,7 +24,7 @@ from app.schemas.entities import (
     EntityType,
     VlmStatus,
 )
-from app.schemas.games import IndexStatus
+from app.schemas.games import IndexMismatchReason, IndexStatus
 from app.schemas.search import (
     AssetSearchHitResponse,
     EntityMatchSource,
@@ -33,11 +34,18 @@ from app.schemas.search import (
     SearchRequest,
     SearchResponse,
 )
+from app.schemas.settings import EmbeddingProtocol
 from app.services.asset_vector_service import (
     MAX_KNN_CANDIDATES,
     UNASSIGNED_ENTITY_FILTER,
+    AssetEntityEmbeddingPart,
     AssetVectorService,
+    build_asset_embedding_text,
     read_asset_vector_coverage_sync,
+)
+from app.services.image_processing import (
+    encode_image_data_uri,
+    prepare_image_for_multimodal,
 )
 from app.services.lore_vector_service import (
     ChunkVectorCoverage,
@@ -47,6 +55,7 @@ from app.services.model_client import (
     ASSET_ROLE_ZH_LABELS,
     ModelClientService,
     ModelNotConfiguredError,
+    MultimodalRerankDocument,
 )
 from app.services.reference_protocol import (
     ReferenceResolveRequest,
@@ -55,7 +64,7 @@ from app.services.reference_protocol import (
     extract_gamelore_references,
     resolve_gamelore_references_sync,
 )
-from app.services.settings_service import SettingsService
+from app.services.settings_service import RawModelsConfig, SettingsService
 from app.services.text_segmentation import (
     build_chunk_index_text,
     build_fts_match_queries,
@@ -67,6 +76,8 @@ logger = logging.getLogger("gamelorehub.search_service")
 
 RRF_K = 60
 RERANK_CANDIDATE_LIMIT = 20
+ASSET_RERANK_CANDIDATE_LIMIT = 20
+ASSET_RERANK_MAX_CANDIDATES = 30
 MAX_LORE_CANDIDATES = 120
 MAX_ENTITY_RELATIONS_PREVIEW = 8
 MAX_ENTITY_ASSETS_PREVIEW = 6
@@ -270,16 +281,21 @@ class _LoreSearchOutcome:
 
 @dataclass(slots=True)
 class AssetSearchFallbackOutcome:
-    """Result of vector-first asset search with non-silent lexical fallback."""
+    """Result of vector-first asset search with optional multimodal Rerank & lexical fallback."""
 
     hits: list[AssetSearchHitResponse]
     used_vector: bool
+    used_rerank: bool
     degraded_to_lexical: bool
     embedding_mismatch: bool
     index_status: IndexStatus
+    mismatch_reason: IndexMismatchReason | None
     embedding_model: str | None
+    embedding_protocol: EmbeddingProtocol | None
     embedding_dim: int | None
     global_embedding_dim: int | None
+    global_embedding_model: str | None
+    global_embedding_protocol: EmbeddingProtocol | None
     indexed_asset_count: int
     total_asset_count: int
     warning: str | None
@@ -345,6 +361,10 @@ class SearchService:
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
         global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model.strip() or None
+        global_protocol: EmbeddingProtocol | None = (
+            raw_models.embedding.protocol if global_model else None
+        )
         focus_entity_id = (
             request.entityId
             if request.entityId and request.entityId != UNASSIGNED_ENTITY_FILTER
@@ -353,7 +373,7 @@ class SearchService:
         query_terms = extract_search_terms(request.query)
 
         # Assets-only mode: vector-first with non-silent lexical fallback when Embedding is
-        # unconfigured/unindexed/unavailable, while still raising 409 on dimension mismatch.
+        # unconfigured/unindexed/unavailable, while still raising 409 on vector space mismatch.
         if request.mode == "assets":
             asset_outcome = await self._search_assets_with_fallback_ctx(
                 safe_game_id=safe_game_id,
@@ -361,13 +381,18 @@ class SearchService:
                 ctx=ctx,
                 request=request,
                 query_terms=query_terms,
-                global_dim=global_dim,
+                raw_models=raw_models,
                 warning_prefix="已",
                 raise_on_dim_mismatch=True,
             )
 
             def _read_aux_for_assets(conn: sqlite3.Connection) -> tuple[ChunkVectorCoverage, int]:
-                c_cov = read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
+                c_cov = read_chunk_vector_coverage_sync(
+                    conn,
+                    global_dim=global_dim,
+                    global_model=global_model,
+                    global_protocol=global_protocol,
+                )
                 e_cnt = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
                 return c_cov, e_cnt
 
@@ -379,12 +404,17 @@ class SearchService:
                 entities=[],
                 assets=asset_outcome.hits,
                 meta=SearchMetaResponse(
-                    usedRerank=False,
+                    usedRerank=asset_outcome.used_rerank,
+                    usedAssetRerank=asset_outcome.used_rerank,
                     embeddingMismatch=asset_outcome.embedding_mismatch,
                     indexStatus=asset_outcome.index_status,
+                    indexMismatchReason=asset_outcome.mismatch_reason,
                     embeddingModel=asset_outcome.embedding_model,
+                    embeddingProtocol=asset_outcome.embedding_protocol,
                     embeddingDim=asset_outcome.embedding_dim,
                     globalEmbeddingDim=global_dim,
+                    globalEmbeddingModel=global_model,
+                    globalEmbeddingProtocol=global_protocol,
                     indexedAssetCount=asset_outcome.indexed_asset_count,
                     totalAssetCount=asset_outcome.total_asset_count,
                     indexedChunkCount=chunk_cov.indexed_chunk_count,
@@ -408,8 +438,18 @@ class SearchService:
                 int,
                 int,
             ]:
-                chunk_cov = read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
-                asset_cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+                chunk_cov = read_chunk_vector_coverage_sync(
+                    conn,
+                    global_dim=global_dim,
+                    global_model=global_model,
+                    global_protocol=global_protocol,
+                )
+                asset_cov = read_asset_vector_coverage_sync(
+                    conn,
+                    global_dim=global_dim,
+                    global_model=global_model,
+                    global_protocol=global_protocol,
+                )
                 total_assets = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
                 total_entities = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
                 entity_hits = self._search_entities_sync(
@@ -452,11 +492,16 @@ class SearchService:
                 assets=[],
                 meta=SearchMetaResponse(
                     usedRerank=False,
+                    usedAssetRerank=False,
                     embeddingMismatch=(chunk_cov.index_status == "dim_mismatch"),
                     indexStatus=chunk_cov.index_status,
+                    indexMismatchReason=chunk_cov.mismatch_reason,
                     embeddingModel=chunk_cov.embedding_model,
+                    embeddingProtocol=chunk_cov.embedding_protocol,
                     embeddingDim=chunk_cov.embedding_dim,
                     globalEmbeddingDim=global_dim,
+                    globalEmbeddingModel=global_model,
+                    globalEmbeddingProtocol=global_protocol,
                     indexedAssetCount=indexed_assets,
                     totalAssetCount=total_assets,
                     indexedChunkCount=chunk_cov.indexed_chunk_count,
@@ -480,17 +525,18 @@ class SearchService:
         lore_outcome = await self._search_lore(
             ctx=ctx,
             request=request,
-            global_dim=global_dim,
-            rerank_globally_enabled=raw_models.rerank.enabled,
-            embedding_configured=bool(
-                raw_models.embedding.base_url.strip() and raw_models.embedding.model.strip()
-            ),
+            raw_models=raw_models,
             entity_filter=entity_filter_spec,
             entity_filter_missing=entity_filter_missing,
         )
 
         def _read_aux_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
-            cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+            cov = read_asset_vector_coverage_sync(
+                conn,
+                global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
+            )
             total_assets_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
             total_entities_cnt = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
             return cov.indexed_asset_count, total_assets_cnt, total_entities_cnt
@@ -501,12 +547,15 @@ class SearchService:
         asset_warning: str | None = None
         asset_hits: list[AssetSearchHitResponse] = []
         used_asset_vector = False
+        used_asset_rerank = False
         assets_degraded_to_lexical = False
         embedding_mismatch = lore_outcome.embedding_mismatch
+        mismatch_reason = lore_outcome.coverage.mismatch_reason
         effective_model = lore_outcome.embedding_model
+        effective_protocol = lore_outcome.coverage.embedding_protocol
         effective_dim = lore_outcome.embedding_dim
 
-        # 2. Run Visual Asset search in mode == "all" (vector first, non-silent lexical fallback).
+        # 2. Run Visual Asset search in mode == "all" (vector first, multimodal rerank, fallback).
         if request.mode == "all":
             asset_outcome = await self._search_assets_with_fallback_ctx(
                 safe_game_id=safe_game_id,
@@ -514,20 +563,25 @@ class SearchService:
                 ctx=ctx,
                 request=request,
                 query_terms=query_terms,
-                global_dim=global_dim,
+                raw_models=raw_models,
                 warning_prefix="右栏已",
             )
             asset_hits = asset_outcome.hits
             indexed_assets = asset_outcome.indexed_asset_count
             total_assets = asset_outcome.total_asset_count
             used_asset_vector = asset_outcome.used_vector
+            used_asset_rerank = asset_outcome.used_rerank
             assets_degraded_to_lexical = asset_outcome.degraded_to_lexical
             asset_warning = asset_outcome.warning
             if asset_outcome.embedding_mismatch:
                 embedding_mismatch = True
+                if mismatch_reason is None:
+                    mismatch_reason = asset_outcome.mismatch_reason
             if effective_model is None and asset_outcome.embedding_model:
                 effective_model = asset_outcome.embedding_model
-            if effective_dim is None and asset_outcome.embedding_dim:
+            if effective_protocol is None and asset_outcome.embedding_protocol:
+                effective_protocol = asset_outcome.embedding_protocol
+            if effective_dim is None and asset_outcome.embedding_dim is not None:
                 effective_dim = asset_outcome.embedding_dim
 
         # 3. Run Entity + Relation Web search in mode == "all", enriched by lore & asset hits.
@@ -562,11 +616,16 @@ class SearchService:
             assets=asset_hits,
             meta=SearchMetaResponse(
                 usedRerank=lore_outcome.used_rerank,
+                usedAssetRerank=used_asset_rerank,
                 embeddingMismatch=embedding_mismatch,
                 indexStatus=lore_outcome.coverage.index_status,
+                indexMismatchReason=mismatch_reason,
                 embeddingModel=effective_model,
+                embeddingProtocol=effective_protocol,
                 embeddingDim=effective_dim,
                 globalEmbeddingDim=global_dim,
+                globalEmbeddingModel=global_model,
+                globalEmbeddingProtocol=global_protocol,
                 indexedAssetCount=indexed_assets,
                 totalAssetCount=total_assets,
                 indexedChunkCount=lore_outcome.coverage.indexed_chunk_count,
@@ -597,12 +656,12 @@ class SearchService:
         asset_role: AssetRole | None = None,
         tags: list[str] | None = None,
         vlm_status: VlmStatus | None = None,
+        use_rerank: bool | None = None,
         warning_prefix: str = "已",
     ) -> AssetSearchFallbackOutcome:
-        """Search visual assets via assets_vec first, degrading non-silently to lexical match."""
+        """Search visual assets via assets_vec first, with optional multimodal Rerank & fallback."""
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
-        global_dim = raw_models.embedding.dimensions
         request = SearchRequest(
             query=query,
             mode="assets",
@@ -611,6 +670,7 @@ class SearchService:
             assetRole=asset_role,
             tags=tags or [],
             vlmStatus=vlm_status,
+            useRerank=use_rerank,
         )
         query_terms = extract_search_terms(request.query)
         return await self._search_assets_with_fallback_ctx(
@@ -619,7 +679,7 @@ class SearchService:
             ctx=ctx,
             request=request,
             query_terms=query_terms,
-            global_dim=global_dim,
+            raw_models=raw_models,
             warning_prefix=warning_prefix,
         )
 
@@ -631,27 +691,54 @@ class SearchService:
         ctx: GameContext,
         request: SearchRequest,
         query_terms: list[str],
-        global_dim: int | None,
+        raw_models: RawModelsConfig,
         warning_prefix: str,
         raise_on_dim_mismatch: bool = False,
     ) -> AssetSearchFallbackOutcome:
+        global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model.strip() or None
+        global_protocol: EmbeddingProtocol | None = (
+            raw_models.embedding.protocol if global_model else None
+        )
+        should_rerank_assets = raw_models.rerank.protocol == "vllm_multimodal" and (
+            request.useRerank
+            if request.useRerank is not None
+            else raw_models.rerank.enabled
+        )
+        candidate_top_k = (
+            min(
+                ASSET_RERANK_MAX_CANDIDATES,
+                max(ASSET_RERANK_CANDIDATE_LIMIT, request.topK * 2),
+            )
+            if should_rerank_assets
+            else request.topK
+        )
+
         def _read_asset_state(conn: sqlite3.Connection) -> tuple[Any, int]:
-            cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+            cov = read_asset_vector_coverage_sync(
+                conn,
+                global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
+            )
             total_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
             return cov, total_cnt
 
         coverage, total_assets = await ctx.run_read(_read_asset_state)
         indexed_assets = coverage.indexed_asset_count
         index_status: IndexStatus = coverage.index_status
+        mismatch_reason: IndexMismatchReason | None = coverage.mismatch_reason
         embedding_mismatch = coverage.index_status == "dim_mismatch"
         effective_model = coverage.embedding_model
+        effective_protocol = coverage.embedding_protocol
         effective_dim = coverage.embedding_dim
 
-        assets_req = request.model_copy(update={"mode": "assets"})
+        assets_req = request.model_copy(update={"mode": "assets", "topK": candidate_top_k})
         asset_hits: list[AssetSearchHitResponse] = []
         used_asset_vector = False
+        used_asset_rerank = False
         assets_degraded_to_lexical = False
-        asset_warning: str | None = None
+        asset_warnings: list[str] = []
         fallback_reason: str | None = None
 
         try:
@@ -694,18 +781,21 @@ class SearchService:
                     f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配，"
                     "可点击「一键重建向量索引」启用语义搜图"
                 )
-            else:
-                asset_warning = assets_res.meta.warning
+            elif assets_res.meta.warning:
+                asset_warnings.append(assets_res.meta.warning)
         except ConflictError as exc:
             if exc.code == "EMBEDDING_DIM_MISMATCH":
                 if raise_on_dim_mismatch:
                     raise
                 embedding_mismatch = True
                 index_status = "dim_mismatch"
+                if mismatch_reason is None and isinstance(exc.details, dict):
+                    raw_reason = exc.details.get("reason")
+                    if raw_reason in ("dim", "model", "protocol"):
+                        mismatch_reason = raw_reason
                 fallback_reason = (
-                    f"当前游戏向量索引维度与全局 Embedding 配置不一致，"
-                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配，"
-                    "请点击「一键重建向量索引」恢复语义搜图"
+                    f"{exc.message}；"
+                    f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配"
                 )
             else:
                 fallback_reason = (
@@ -719,7 +809,7 @@ class SearchService:
                     f"{warning_prefix}降级为画面描述/标签/关联实体文本匹配"
                 )
             else:
-                asset_warning = "尚未配置 Embedding 向量模型，且当前游戏尚无视觉素材"
+                asset_warnings.append("尚未配置 Embedding 向量模型，且当前游戏尚无视觉素材")
         except AppError as exc:
             fallback_reason = (
                 f"以文搜图语义调用失败（{exc.message}），"
@@ -728,7 +818,7 @@ class SearchService:
 
         if fallback_reason is not None:
             assets_degraded_to_lexical = True
-            asset_warning = fallback_reason
+            asset_warnings.append(fallback_reason)
             if total_assets > 0:
                 asset_hits = await ctx.run_read(
                     lambda conn: self._search_assets_lexical_sync(
@@ -737,7 +827,7 @@ class SearchService:
                         game_record=game_record,
                         query=request.query,
                         query_terms=query_terms,
-                        top_k=request.topK,
+                        top_k=candidate_top_k,
                         entity_id=request.entityId,
                         asset_role=request.assetRole,
                         tags=request.tags,
@@ -745,19 +835,120 @@ class SearchService:
                     )
                 )
 
+        # Optional multimodal Rerank on Top-20 visual asset candidates (Qwen3-VL-Reranker).
+        if should_rerank_assets and asset_hits:
+            rerank_pool = asset_hits[: min(len(asset_hits), ASSET_RERANK_MAX_CANDIDATES)]
+            try:
+                mm_docs = await self._build_asset_rerank_documents(ctx, rerank_pool)
+                rerank_res = await self._model_client.rerank_multimodal_documents(
+                    query=request.query,
+                    documents=mm_docs,
+                    top_n=min(len(rerank_pool), request.topK),
+                    task="assets",
+                )
+                reranked_hits: list[AssetSearchHitResponse] = []
+                for rr_item in rerank_res.results:
+                    cand = rerank_pool[rr_item.index]
+                    rr_score = round(rr_item.score, 4)
+                    reranked_hits.append(
+                        cand.model_copy(
+                            update={
+                                "score": rr_score,
+                                "rerankScore": rr_score,
+                            }
+                        )
+                    )
+                if reranked_hits:
+                    asset_hits = reranked_hits[: request.topK]
+                    used_asset_rerank = True
+            except ModelNotConfiguredError as exc:
+                asset_warnings.append(
+                    f"已开启多模态 Rerank，但模型未完整配置（{exc.message}），"
+                    "视觉素材已回退至原排序"
+                )
+                asset_hits = asset_hits[: request.topK]
+            except AppError as exc:
+                logger.warning("Multimodal asset rerank failed, falling back: %s", exc.message)
+                asset_warnings.append(
+                    f"视觉素材多模态 Rerank 重排失败（{exc.message}），已自动回退至原排序"
+                )
+                asset_hits = asset_hits[: request.topK]
+            except Exception as exc:
+                logger.exception("Unexpected error during multimodal asset rerank")
+                asset_warnings.append(
+                    f"视觉素材多模态 Rerank 重排异常（{exc}），已自动回退至原排序"
+                )
+                asset_hits = asset_hits[: request.topK]
+        else:
+            asset_hits = asset_hits[: request.topK]
+
+        combined_asset_warning = "；".join(dict.fromkeys(w for w in asset_warnings if w)) or None
         return AssetSearchFallbackOutcome(
             hits=asset_hits,
             used_vector=used_asset_vector,
+            used_rerank=used_asset_rerank,
             degraded_to_lexical=assets_degraded_to_lexical,
             embedding_mismatch=embedding_mismatch,
             index_status=index_status,
+            mismatch_reason=mismatch_reason,
             embedding_model=effective_model,
+            embedding_protocol=effective_protocol,
             embedding_dim=effective_dim,
             global_embedding_dim=global_dim,
+            global_embedding_model=global_model,
+            global_embedding_protocol=global_protocol,
             indexed_asset_count=indexed_assets,
             total_asset_count=total_assets,
-            warning=asset_warning,
+            warning=combined_asset_warning,
         )
+
+    @staticmethod
+    async def _build_asset_rerank_documents(
+        ctx: GameContext,
+        candidates: list[AssetSearchHitResponse],
+    ) -> list[MultimodalRerankDocument]:
+        """Encode candidate asset images (<=1024px & <=1MP JPEG) + metadata for Rerank."""
+        sem = asyncio.Semaphore(8)
+
+        async def _encode_one(hit: AssetSearchHitResponse) -> MultimodalRerankDocument:
+            asset = hit.asset
+            bindings = [
+                AssetEntityEmbeddingPart(
+                    entity_name=b.entity.name,
+                    entity_aliases=(),
+                    entity_type=b.entity.type,
+                    asset_role=b.assetRole,
+                    note=b.note,
+                )
+                for b in asset.entities
+            ]
+            meta_text = build_asset_embedding_text(
+                vlm_caption=asset.vlmCaption,
+                tags=asset.tags,
+                bindings=bindings,
+            )
+            if not meta_text:
+                meta_text = asset.originalName
+
+            data_uri: str | None = None
+            async with sem:
+                try:
+                    asset_path = ctx.resolve_subpath("assets", asset.storageName)
+                    jpeg_bytes = await asyncio.to_thread(prepare_image_for_multimodal, asset_path)
+                    data_uri = encode_image_data_uri(jpeg_bytes, mime_type="image/jpeg")
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to encode image %s for multimodal rerank, falling back to text: %s",
+                        asset.id,
+                        exc,
+                    )
+
+            return MultimodalRerankDocument(
+                text=meta_text or None,
+                image_data_uri=data_uri,
+            )
+
+        return list(await asyncio.gather(*(_encode_one(hit) for hit in candidates)))
 
     # ------------------------------------------------------------------
     # Lore Hybrid RAG (FTS5 + sqlite-vec + RRF + Optional Rerank)
@@ -803,14 +994,26 @@ class SearchService:
         *,
         ctx: GameContext,
         request: SearchRequest,
-        global_dim: int | None,
-        rerank_globally_enabled: bool,
-        embedding_configured: bool,
+        raw_models: RawModelsConfig,
         entity_filter: _EntityFilterSpec | None,
         entity_filter_missing: bool,
     ) -> _LoreSearchOutcome:
+        global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model.strip() or None
+        global_protocol: EmbeddingProtocol | None = (
+            raw_models.embedding.protocol if global_model else None
+        )
+        rerank_globally_enabled = raw_models.rerank.enabled
+        embedding_configured = bool(
+            raw_models.embedding.base_url.strip() and raw_models.embedding.model.strip()
+        )
         coverage = await ctx.run_read(
-            lambda conn: read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
+            lambda conn: read_chunk_vector_coverage_sync(
+                conn,
+                global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
+            )
         )
         warnings: list[str] = []
         embedding_mismatch = coverage.index_status == "dim_mismatch"
@@ -872,10 +1075,15 @@ class SearchService:
         if coverage.index_status == "dim_mismatch":
             embedding_mismatch = True
             degraded_to_fts = True
+            base_mismatch_msg = (
+                coverage.mismatch_message
+                or (
+                    f"当前游戏向量索引维度（{coverage.embedding_dim}）与全局 Embedding 配置维度"
+                    f"（{global_dim}）不一致"
+                )
+            )
             warnings.append(
-                f"当前游戏向量索引维度（{coverage.embedding_dim}）与全局 Embedding 配置维度"
-                f"（{global_dim}）不一致，已降级为中文关键词（FTS5）检索，"
-                "请点击「一键重建向量索引」恢复语义召回"
+                f"{base_mismatch_msg}，已降级为中文关键词（FTS5）检索"
             )
         elif not embedding_configured:
             degraded_to_fts = True
@@ -890,7 +1098,11 @@ class SearchService:
             )
         else:
             try:
-                query_vec, emb_meta = await self._model_client.embed_text(request.query)
+                query_vec, emb_meta = await self._model_client.embed_text(
+                    request.query,
+                    is_query=True,
+                    task="lore",
+                )
                 if (
                     coverage.embedding_dim is not None
                     and emb_meta.dimension != coverage.embedding_dim
@@ -1049,6 +1261,7 @@ class SearchService:
                     query=request.query,
                     documents=rerank_docs,
                     top_n=min(len(rerank_pool), request.topK),
+                    task="lore",
                 )
                 reranked: list[_FusedChunkCandidate] = []
                 for rr_item in rerank_res.results:

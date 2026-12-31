@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -12,7 +13,9 @@ import sqlite_vec
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
 from app.db.knowledge_schema import (
+    KnowledgeStats,
     ensure_vector_tables_sync,
+    evaluate_vector_index_status,
     read_knowledge_stats_sync,
 )
 from app.errors import AppError, ConflictError, NotFoundError
@@ -22,18 +25,24 @@ from app.schemas.assets import (
     VectorSyncResponse,
 )
 from app.schemas.entities import EntitySummaryResponse
-from app.schemas.games import IndexStatus
+from app.schemas.games import IndexMismatchReason, IndexStatus
 from app.schemas.search import (
     AssetSearchHitResponse,
     SearchMetaResponse,
     SearchRequest,
     SearchResponse,
 )
+from app.schemas.settings import EmbeddingProtocol
+from app.services.image_processing import (
+    encode_image_data_uri,
+    prepare_image_for_multimodal,
+)
 from app.services.model_client import (
     ASSET_ROLE_ZH_LABELS,
     ENTITY_TYPE_ZH_LABELS,
     ModelClientService,
     ModelNotConfiguredError,
+    MultimodalEmbeddingItem,
 )
 from app.services.reference_protocol import build_ref_uri
 from app.services.settings_service import SettingsService
@@ -58,10 +67,11 @@ class AssetEntityEmbeddingPart:
 
 @dataclass(frozen=True, slots=True)
 class AssetVectorInput:
-    """Composed embedding text and metadata for a single asset."""
+    """Composed embedding text and disk storage metadata for a single asset."""
 
     asset_id: str
     original_name: str
+    storage_name: str
     text: str
 
 
@@ -72,9 +82,42 @@ class AssetVectorCoverage:
     indexed_asset_count: int
     indexable_asset_count: int
     index_status: IndexStatus
+    mismatch_reason: IndexMismatchReason | None
+    mismatch_message: str | None
     embedding_model: str | None
+    embedding_protocol: EmbeddingProtocol | None
     embedding_dim: int | None
     global_embedding_dim: int | None
+    global_embedding_model: str | None
+    global_embedding_protocol: EmbeddingProtocol | None
+
+
+async def build_asset_multimodal_embedding_item(
+    ctx: GameContext,
+    item: AssetVectorInput,
+) -> MultimodalEmbeddingItem:
+    """Load and downscale an asset image into a <=1024px & <=1MP JPEG Data URI + metadata."""
+    asset_path = ctx.resolve_subpath("assets", item.storage_name)
+    jpeg_bytes = await asyncio.to_thread(prepare_image_for_multimodal, asset_path)
+    data_uri = encode_image_data_uri(jpeg_bytes, mime_type="image/jpeg")
+    cleaned_text = item.text.strip() or None
+    return MultimodalEmbeddingItem(text=cleaned_text, image_data_uris=(data_uri,))
+
+
+async def prepare_asset_multimodal_embedding_items(
+    ctx: GameContext,
+    items: list[AssetVectorInput],
+    *,
+    concurrency: int = 8,
+) -> list[MultimodalEmbeddingItem]:
+    """Prepare a batch of asset multimodal embedding payloads concurrently off the event loop."""
+    sem = asyncio.Semaphore(max(1, min(8, concurrency)))
+
+    async def _prep(item: AssetVectorInput) -> MultimodalEmbeddingItem:
+        async with sem:
+            return await build_asset_multimodal_embedding_item(ctx, item)
+
+    return list(await asyncio.gather(*(_prep(item) for item in items)))
 
 
 def _parse_json_str_list(raw: str | None) -> list[str]:
@@ -149,8 +192,9 @@ def upsert_asset_vectors_sync(
     delete_ids: list[str],
     embedding_dim: int,
     embedding_model: str | None,
+    embedding_protocol: EmbeddingProtocol | None = None,
 ) -> int:
-    """Upsert asset vectors into assets_vec with strict dimension validation and orphan guard."""
+    """Upsert asset vectors into assets_vec with strict vector space validation & orphan guard."""
     if delete_ids:
         delete_asset_vectors_sync(conn, delete_ids)
 
@@ -159,14 +203,28 @@ def upsert_asset_vectors_sync(
 
     stats = read_knowledge_stats_sync(conn)
     if stats.vector_tables_ready and stats.embedding_dim is not None:
-        if stats.embedding_dim != embedding_dim:
+        evaluation = evaluate_vector_index_status(
+            stats,
+            global_dim=embedding_dim,
+            global_model=embedding_model,
+            global_protocol=embedding_protocol,
+        )
+        if evaluation.index_status == "dim_mismatch":
             raise ConflictError(
-                f"当前游戏向量索引维度为 {stats.embedding_dim}，与当前 Embedding 返回维度 "
-                f"{embedding_dim} 不一致，请先点击「重建视觉向量索引」",
+                evaluation.mismatch_message
+                or (
+                    f"当前游戏向量索引维度为 {stats.embedding_dim}，与当前 Embedding 返回维度 "
+                    f"{embedding_dim} 不一致，请先点击「一键重建向量索引」"
+                ),
                 code="EMBEDDING_DIM_MISMATCH",
                 details={
+                    "reason": evaluation.mismatch_reason,
                     "gameDim": stats.embedding_dim,
                     "actualDim": embedding_dim,
+                    "gameModel": stats.embedding_model,
+                    "actualModel": embedding_model,
+                    "gameProtocol": evaluation.effective_game_protocol,
+                    "actualProtocol": embedding_protocol,
                 },
             )
     else:
@@ -174,6 +232,7 @@ def upsert_asset_vectors_sync(
             conn,
             embedding_dim=embedding_dim,
             embedding_model=embedding_model,
+            embedding_protocol=embedding_protocol,
         )
 
     candidate_ids = list(vectors_by_asset_id.keys())
@@ -211,7 +270,7 @@ def load_asset_vector_inputs_sync(
         placeholders = ", ".join("?" for _ in unique_ids)
         asset_rows = conn.execute(
             f"""
-            SELECT id, original_name, tags_json, vlm_caption
+            SELECT id, original_name, storage_name, tags_json, vlm_caption
             FROM assets
             WHERE id IN ({placeholders})
             ORDER BY created_at ASC, id ASC
@@ -221,7 +280,7 @@ def load_asset_vector_inputs_sync(
     else:
         asset_rows = conn.execute(
             """
-            SELECT id, original_name, tags_json, vlm_caption
+            SELECT id, original_name, storage_name, tags_json, vlm_caption
             FROM assets
             ORDER BY created_at ASC, id ASC
             """
@@ -271,6 +330,7 @@ def load_asset_vector_inputs_sync(
             AssetVectorInput(
                 asset_id=aid,
                 original_name=str(row["original_name"]),
+                storage_name=str(row["storage_name"]),
                 text=text,
             )
         )
@@ -281,16 +341,17 @@ def read_asset_vector_coverage_sync(
     conn: sqlite3.Connection,
     *,
     global_dim: int | None,
+    global_model: str | None = None,
+    global_protocol: EmbeddingProtocol | None = None,
 ) -> AssetVectorCoverage:
-    """Compute vector index readiness, dim status, and asset indexing coverage."""
+    """Compute vector index readiness, consistency status, and asset indexing coverage."""
     stats = read_knowledge_stats_sync(conn)
-
-    if stats.embedding_dim is None or not stats.vector_tables_ready:
-        index_status: IndexStatus = "uninitialized"
-    elif global_dim is not None and stats.embedding_dim != global_dim:
-        index_status = "dim_mismatch"
-    else:
-        index_status = "ready"
+    evaluation = evaluate_vector_index_status(
+        stats,
+        global_dim=global_dim,
+        global_model=global_model,
+        global_protocol=global_protocol,
+    )
 
     indexed_count = 0
     if has_assets_vec_table_sync(conn):
@@ -304,15 +365,30 @@ def read_asset_vector_coverage_sync(
         indexed_count = int(row["cnt"]) if row is not None else 0
 
     all_inputs = load_asset_vector_inputs_sync(conn, asset_ids=None)
-    indexable_count = sum(1 for item in all_inputs if item.text)
+    is_multimodal_target = (
+        global_protocol == "vllm_multimodal"
+        or (global_protocol is None and evaluation.effective_game_protocol == "vllm_multimodal")
+    )
+    indexable_count = (
+        len(all_inputs)
+        if is_multimodal_target
+        else sum(1 for item in all_inputs if item.text)
+    )
 
     return AssetVectorCoverage(
         indexed_asset_count=indexed_count,
         indexable_asset_count=indexable_count,
-        index_status=index_status,
+        index_status=evaluation.index_status,
+        mismatch_reason=evaluation.mismatch_reason,
+        mismatch_message=evaluation.mismatch_message,
         embedding_model=stats.embedding_model,
+        embedding_protocol=evaluation.effective_game_protocol,
         embedding_dim=stats.embedding_dim,
         global_embedding_dim=global_dim,
+        global_embedding_model=(global_model.strip() or None) if global_model else None,
+        global_embedding_protocol=(
+            global_protocol if (global_model and global_model.strip()) else None
+        ),
     )
 
 
@@ -415,18 +491,30 @@ class AssetVectorService:
     ) -> VectorSyncResponse:
         _safe_id, _record, ctx = await self._resolve_game_context(game_id)
 
-        def _load(conn: sqlite3.Connection) -> tuple[list[AssetVectorInput], int | None, bool]:
+        def _load(conn: sqlite3.Connection) -> tuple[list[AssetVectorInput], KnowledgeStats]:
             stats = read_knowledge_stats_sync(conn)
             inputs = load_asset_vector_inputs_sync(conn, asset_ids=unique_ids)
-            return inputs, stats.embedding_dim, stats.vector_tables_ready
+            return inputs, stats
 
-        inputs, game_dim, tables_ready = await ctx.run_read(_load)
+        inputs, stats = await ctx.run_read(_load)
+        game_dim = stats.embedding_dim
+        tables_ready = stats.vector_tables_ready
         found_ids = {item.asset_id for item in inputs}
-        to_embed = [item for item in inputs if item.text]
-        to_delete = [item.asset_id for item in inputs if not item.text]
+
+        raw_models = await self._settings_service.get_raw_models_config()
+        is_multimodal_cfg = raw_models.embedding.protocol == "vllm_multimodal"
+
+        if is_multimodal_cfg:
+            to_embed = [item for item in inputs if item.storage_name or item.text]
+            to_delete = [
+                item.asset_id for item in inputs if not item.storage_name and not item.text
+            ]
+        else:
+            to_embed = [item for item in inputs if item.text]
+            to_delete = [item.asset_id for item in inputs if not item.text]
         to_delete.extend(aid for aid in unique_ids if aid not in found_ids)
 
-        # If nothing has indexable text, only clean up any stale vectors without calling Embedding.
+        # If nothing is indexable, only clean up any stale vectors without calling Embedding.
         if not to_embed:
             if to_delete:
                 await ctx.run_write(lambda conn: delete_asset_vectors_sync(conn, to_delete))
@@ -437,43 +525,57 @@ class AssetVectorService:
                 skippedCount=len(unique_ids),
             )
 
-        # Fail fast on unconfigured Embedding or pre-known dimension mismatch before HTTP calls.
+        # Fail fast on unconfigured Embedding or vector space mismatch before HTTP calls.
         emb_cfg = await self._model_client.get_embedding_config()
-        if tables_ready and game_dim is not None and emb_cfg.dimensions is not None:
-            if emb_cfg.dimensions != game_dim:
-                raise ConflictError(
-                    f"当前游戏向量索引维度（{game_dim}）与全局 Embedding 配置维度"
-                    f"（{emb_cfg.dimensions}）不一致，请先点击「重建视觉向量索引」",
-                    code="EMBEDDING_DIM_MISMATCH",
-                    details={
-                        "gameDim": game_dim,
-                        "globalDim": emb_cfg.dimensions,
-                    },
-                )
+        precheck = evaluate_vector_index_status(
+            stats,
+            global_dim=emb_cfg.dimensions,
+            global_model=emb_cfg.model,
+            global_protocol=emb_cfg.protocol,
+        )
+        if precheck.index_status == "dim_mismatch":
+            raise ConflictError(
+                precheck.mismatch_message
+                or "当前游戏向量索引与全局 Embedding 配置不一致，请先点击「一键重建向量索引」",
+                code="EMBEDDING_DIM_MISMATCH",
+                details={
+                    "reason": precheck.mismatch_reason,
+                    "gameDim": game_dim,
+                    "globalDim": emb_cfg.dimensions,
+                    "gameModel": stats.embedding_model,
+                    "globalModel": emb_cfg.model,
+                    "gameProtocol": precheck.effective_game_protocol,
+                    "globalProtocol": emb_cfg.protocol,
+                },
+            )
 
         vectors_by_asset_id: dict[str, list[float]] = {}
+        failed_ids: list[str] = []
+        first_item_error: AppError | None = None
         actual_dim: int | None = None
         actual_model: str = emb_cfg.model
+        actual_protocol: EmbeddingProtocol = emb_cfg.protocol
 
-        for start in range(0, len(to_embed), EMBEDDING_BATCH_SIZE):
-            batch = to_embed[start : start + EMBEDDING_BATCH_SIZE]
-            batch_res = await self._model_client.embed_texts([item.text for item in batch])
+        def _validate_dim(dim: int, model_name: str, protocol_name: EmbeddingProtocol) -> None:
+            nonlocal actual_dim, actual_model, actual_protocol
             if actual_dim is None:
-                actual_dim = batch_res.dimension
-                actual_model = batch_res.model
-            elif batch_res.dimension != actual_dim:
+                actual_dim = dim
+                actual_model = model_name
+                actual_protocol = protocol_name
+            elif dim != actual_dim:
                 raise ConflictError(
-                    f"Embedding 响应维度发生漂移（{actual_dim} vs {batch_res.dimension}）",
+                    f"Embedding 响应维度发生漂移（{actual_dim} vs {dim}）",
                     code="EMBEDDING_DIM_MISMATCH",
-                    details={"expectedDim": actual_dim, "actualDim": batch_res.dimension},
+                    details={"reason": "dim", "expectedDim": actual_dim, "actualDim": dim},
                 )
 
             if tables_ready and game_dim is not None and actual_dim != game_dim:
                 raise ConflictError(
                     f"当前游戏向量索引维度为 {game_dim}，但当前模型实测输出为 {actual_dim} 维，"
-                    f"请先点击「重建视觉向量索引」",
+                    f"请先点击「一键重建向量索引」",
                     code="EMBEDDING_DIM_MISMATCH",
                     details={
+                        "reason": "dim",
                         "gameDim": game_dim,
                         "globalDim": emb_cfg.dimensions,
                         "actualDim": actual_dim,
@@ -489,25 +591,93 @@ class AssetVectorService:
                     f"{actual_dim} 维，请在「模型与系统设置」中核对并探测维度后重试",
                     code="EMBEDDING_DIM_MISMATCH",
                     details={
+                        "reason": "dim",
                         "gameDim": None,
                         "globalDim": emb_cfg.dimensions,
                         "actualDim": actual_dim,
                     },
                 )
 
-            for item, vector in zip(batch, batch_res.vectors, strict=True):
-                vectors_by_asset_id[item.asset_id] = vector
+        batch_size = max(EMBEDDING_BATCH_SIZE, emb_cfg.concurrency)
+        for start in range(0, len(to_embed), batch_size):
+            batch = to_embed[start : start + batch_size]
+            if emb_cfg.protocol == "vllm_multimodal":
+                try:
+                    mm_items = await prepare_asset_multimodal_embedding_items(
+                        ctx,
+                        batch,
+                        concurrency=emb_cfg.concurrency,
+                    )
+                    batch_res = await self._model_client.embed_items(
+                        mm_items,
+                        is_query=False,
+                        task="assets",
+                    )
+                    _validate_dim(batch_res.dimension, batch_res.model, batch_res.protocol)
+                    for item, vector in zip(batch, batch_res.vectors, strict=True):
+                        vectors_by_asset_id[item.asset_id] = vector
+                except ConflictError:
+                    raise
+                except AppError as batch_err:
+                    if len(batch) == 1:
+                        failed_ids.append(batch[0].asset_id)
+                        if first_item_error is None:
+                            first_item_error = batch_err
+                        continue
+                    for item in batch:
+                        try:
+                            mm_item = await build_asset_multimodal_embedding_item(ctx, item)
+                            vec, meta = await self._model_client.embed_multimodal_item(
+                                mm_item,
+                                is_query=False,
+                                task="assets",
+                            )
+                            _validate_dim(meta.dimension, meta.model, meta.protocol)
+                            vectors_by_asset_id[item.asset_id] = vec
+                        except ConflictError:
+                            raise
+                        except AppError as item_err:
+                            failed_ids.append(item.asset_id)
+                            if first_item_error is None:
+                                first_item_error = item_err
+            else:
+                batch_res = await self._model_client.embed_texts(
+                    [item.text for item in batch],
+                    is_query=False,
+                    task="assets",
+                )
+                _validate_dim(batch_res.dimension, batch_res.model, batch_res.protocol)
+                for item, vector in zip(batch, batch_res.vectors, strict=True):
+                    vectors_by_asset_id[item.asset_id] = vector
 
-        assert actual_dim is not None
-        written = await ctx.run_write(
-            lambda conn: upsert_asset_vectors_sync(
-                conn,
-                vectors_by_asset_id=vectors_by_asset_id,
-                delete_ids=to_delete,
-                embedding_dim=actual_dim,
-                embedding_model=actual_model,
+        written = 0
+        if vectors_by_asset_id and actual_dim is not None:
+            written = await ctx.run_write(
+                lambda conn: upsert_asset_vectors_sync(
+                    conn,
+                    vectors_by_asset_id=vectors_by_asset_id,
+                    delete_ids=to_delete,
+                    embedding_dim=actual_dim,
+                    embedding_model=actual_model,
+                    embedding_protocol=actual_protocol,
+                )
             )
-        )
+        elif to_delete:
+            await ctx.run_write(lambda conn: delete_asset_vectors_sync(conn, to_delete))
+
+        if failed_ids:
+            err_msg = first_item_error.message if first_item_error else "部分素材多模态向量化失败"
+            err_code = first_item_error.code if first_item_error else "VECTOR_SYNC_ERROR"
+            if written == 0 and first_item_error is not None:
+                raise first_item_error
+            return VectorSyncResponse(
+                status="error",
+                code=err_code,
+                message=f"已同步 {written} 张素材向量，{len(failed_ids)} 张失败：{err_msg}",
+                indexedCount=written,
+                skippedCount=len(unique_ids) - written,
+            )
+
         return VectorSyncResponse(
             status="synced",
             indexedCount=written,
@@ -519,9 +689,16 @@ class AssetVectorService:
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
         global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model.strip() or None
+        global_protocol = raw_models.embedding.protocol if global_model else None
 
         def _read_index_state(conn: sqlite3.Connection) -> tuple[AssetVectorCoverage, int]:
-            cov = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+            cov = read_asset_vector_coverage_sync(
+                conn,
+                global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
+            )
             total_assets = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
             return cov, total_assets
 
@@ -548,15 +725,23 @@ class AssetVectorService:
                 ),
             )
 
-        # Check dimension mismatch & Embedding configuration before querying assets_vec.
+        # Check vector space mismatch & Embedding configuration before querying assets_vec.
         if coverage.index_status == "dim_mismatch":
             raise ConflictError(
-                f"当前游戏向量索引维度（{coverage.embedding_dim}）与全局 Embedding 配置维度"
-                f"（{global_dim}）不一致，请先点击「重建视觉向量索引」",
+                coverage.mismatch_message
+                or (
+                    f"当前游戏向量索引维度（{coverage.embedding_dim}）与全局 Embedding 配置维度"
+                    f"（{global_dim}）不一致，请先点击「一键重建向量索引」"
+                ),
                 code="EMBEDDING_DIM_MISMATCH",
                 details={
+                    "reason": coverage.mismatch_reason,
                     "gameDim": coverage.embedding_dim,
                     "globalDim": global_dim,
+                    "gameModel": coverage.embedding_model,
+                    "globalModel": global_model,
+                    "gameProtocol": coverage.embedding_protocol,
+                    "globalProtocol": global_protocol,
                 },
             )
 
@@ -568,7 +753,7 @@ class AssetVectorService:
                 if total_assets == 0
                 else (
                     "当前游戏尚无已向量化的视觉素材，"
-                    "请先执行 VLM 打标、补充描述/标签或重建视觉向量索引"
+                    "请先重建视觉向量索引，或执行 VLM 打标/补充描述标签"
                 )
             )
             return SearchResponse(
@@ -590,13 +775,18 @@ class AssetVectorService:
                 ),
             )
 
-        query_vec, emb_meta = await self._model_client.embed_text(request.query)
+        query_vec, emb_meta = await self._model_client.embed_text(
+            request.query,
+            is_query=True,
+            task="assets",
+        )
         if coverage.embedding_dim is not None and emb_meta.dimension != coverage.embedding_dim:
             raise ConflictError(
                 f"当前游戏向量索引维度为 {coverage.embedding_dim}，但当前 Embedding 模型输出为 "
-                f"{emb_meta.dimension} 维，请先点击「重建视觉向量索引」",
+                f"{emb_meta.dimension} 维，请先点击「一键重建向量索引」",
                 code="EMBEDDING_DIM_MISMATCH",
                 details={
+                    "reason": "dim",
                     "gameDim": coverage.embedding_dim,
                     "globalDim": global_dim,
                     "actualDim": emb_meta.dimension,

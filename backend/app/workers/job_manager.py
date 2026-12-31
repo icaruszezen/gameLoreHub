@@ -28,11 +28,14 @@ from app.schemas.jobs import (
     VlmBatchRequest,
     VlmBatchResponse,
 )
+from app.schemas.settings import EmbeddingProtocol
 from app.services.asset_vector_service import (
     EMBEDDING_BATCH_SIZE,
     AssetVectorInput,
     AssetVectorService,
+    build_asset_multimodal_embedding_item,
     load_asset_vector_inputs_sync,
+    prepare_asset_multimodal_embedding_items,
     upsert_asset_vectors_sync,
 )
 from app.services.chunking import (
@@ -648,7 +651,8 @@ class JobManager:
     async def enqueue_rebuild_vectors(self, game_id: str) -> ReindexResponse:
         """Start a background rebuild_vectors job to recreate BOTH chunks_vec and assets_vec."""
         safe_game_id, _game_record, ctx = await self._resolve_game_context(game_id)
-        await self._model_client.get_embedding_config()
+        emb_cfg = await self._model_client.get_embedding_config()
+        is_multimodal = emb_cfg.protocol == "vllm_multimodal"
 
         async with self._lock:
             existing = self._active_jobs.get(safe_game_id, {})
@@ -665,7 +669,11 @@ class JobManager:
             all_chunk_inputs = load_chunk_vector_inputs_sync(conn)
             indexable_chunks = [item for item in all_chunk_inputs if item.text]
             all_asset_inputs = load_asset_vector_inputs_sync(conn, asset_ids=None)
-            indexable_assets = [item for item in all_asset_inputs if item.text]
+            indexable_assets = (
+                [item for item in all_asset_inputs if item.storage_name or item.text]
+                if is_multimodal
+                else [item for item in all_asset_inputs if item.text]
+            )
             total_items = len(indexable_chunks) + len(indexable_assets)
 
             now = utc_now_iso()
@@ -1422,15 +1430,21 @@ class JobManager:
             )
 
             emb_cfg = await self._model_client.get_embedding_config()
+            target_protocol: EmbeddingProtocol = emb_cfg.protocol
 
             if total == 0:
                 if emb_cfg.dimensions is not None:
                     target_dim = emb_cfg.dimensions
                     target_model = emb_cfg.model
                 else:
-                    _, probe_meta = await self._model_client.embed_text("GameLoreHub reindex probe")
+                    _, probe_meta = await self._model_client.embed_text(
+                        "GameLoreHub reindex probe",
+                        is_query=False,
+                        task="general",
+                    )
                     target_dim = probe_meta.dimension
                     target_model = probe_meta.model
+                    target_protocol = probe_meta.protocol
 
                 await self._safe_run_write(
                     ctx,
@@ -1439,6 +1453,7 @@ class JobManager:
                         job_id=job_id,
                         embedding_dim=target_dim,
                         embedding_model=target_model,
+                        embedding_protocol=target_protocol,
                     ),
                 )
                 if not ctx.is_closed:
@@ -1458,6 +1473,7 @@ class JobManager:
                 *,
                 cur_dim: int,
                 cur_model: str,
+                cur_protocol: EmbeddingProtocol = target_protocol,
             ) -> None:
                 nonlocal recreated
                 if recreated:
@@ -1466,6 +1482,7 @@ class JobManager:
                     conn,
                     embedding_dim=cur_dim,
                     embedding_model=cur_model,
+                    embedding_protocol=cur_protocol,
                 )
                 # Also refresh chunks_fts cleanly so legacy pre-FTS chunks are fully indexed.
                 rebuild_all_chunks_fts_sync(conn)
@@ -1494,19 +1511,25 @@ class JobManager:
                         code="EMBEDDING_DIM_MISMATCH",
                     )
 
+            batch_size = max(EMBEDDING_BATCH_SIZE, emb_cfg.concurrency)
+
             # Phase 1: Rebuild chunks_vec (and chunks_fts).
-            for start in range(0, total_chunks, EMBEDDING_BATCH_SIZE):
+            for start in range(0, total_chunks, batch_size):
                 if running.cancel_event.is_set() or ctx.is_closed:
                     await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
                     return
 
-                batch = chunk_inputs[start : start + EMBEDDING_BATCH_SIZE]
+                batch = chunk_inputs[start : start + batch_size]
                 batch_vectors: dict[str, list[float]] = {}
                 batch_failed_ids: list[str] = []
                 batch_errors: list[dict[str, Any]] = []
 
                 try:
-                    batch_res = await self._model_client.embed_texts([item.text for item in batch])
+                    batch_res = await self._model_client.embed_texts(
+                        [item.text for item in batch],
+                        is_query=False,
+                        task="lore",
+                    )
                     _validate_emb_dim(batch_res.dimension, batch_res.model)
                     for item, vec in zip(batch, batch_res.vectors, strict=True):
                         batch_vectors[item.chunk_id] = vec
@@ -1523,7 +1546,11 @@ class JobManager:
                             await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
                             return
                         try:
-                            vec, meta = await self._model_client.embed_text(item.text)
+                            vec, meta = await self._model_client.embed_text(
+                                item.text,
+                                is_query=False,
+                                task="lore",
+                            )
                             _validate_emb_dim(meta.dimension, meta.model)
                             batch_vectors[item.chunk_id] = vec
                         except ConflictError:
@@ -1551,6 +1578,7 @@ class JobManager:
                     cur_errors: list[dict[str, Any]] = batch_errors,
                     cur_dim: int | None = target_dim,
                     cur_model: str = target_model,
+                    cur_protocol: EmbeddingProtocol = target_protocol,
                     prev_done: int = done_count,
                     prev_failed: int = failed_count,
                     prev_chunk_done: int = chunk_done_count,
@@ -1558,13 +1586,19 @@ class JobManager:
                     now = utc_now_iso()
                     written = 0
                     if cur_vectors and cur_dim is not None:
-                        _ensure_recreated_sync(conn, cur_dim=cur_dim, cur_model=cur_model)
+                        _ensure_recreated_sync(
+                            conn,
+                            cur_dim=cur_dim,
+                            cur_model=cur_model,
+                            cur_protocol=cur_protocol,
+                        )
                         written = upsert_chunk_vectors_sync(
                             conn,
                             vectors_by_chunk_id=cur_vectors,
                             delete_ids=[],
                             embedding_dim=cur_dim,
                             embedding_model=cur_model,
+                            embedding_protocol=cur_protocol,
                         )
                     if cur_failed_ids:
                         mark_chunks_embedding_status_sync(conn, cur_failed_ids, "error")
@@ -1601,17 +1635,33 @@ class JobManager:
                 done_count, failed_count, chunk_done_count = updated_chunk
 
             # Phase 2: Rebuild assets_vec.
-            for start in range(0, total_assets, EMBEDDING_BATCH_SIZE):
+            for start in range(0, total_assets, batch_size):
                 if running.cancel_event.is_set() or ctx.is_closed:
                     await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
                     return
 
-                batch = asset_inputs[start : start + EMBEDDING_BATCH_SIZE]
+                batch = asset_inputs[start : start + batch_size]
                 batch_vectors = {}
                 batch_errors = []
 
                 try:
-                    batch_res = await self._model_client.embed_texts([item.text for item in batch])
+                    if target_protocol == "vllm_multimodal":
+                        mm_items = await prepare_asset_multimodal_embedding_items(
+                            ctx,
+                            batch,
+                            concurrency=emb_cfg.concurrency,
+                        )
+                        batch_res = await self._model_client.embed_items(
+                            mm_items,
+                            is_query=False,
+                            task="assets",
+                        )
+                    else:
+                        batch_res = await self._model_client.embed_texts(
+                            [item.text for item in batch],
+                            is_query=False,
+                            task="assets",
+                        )
                     _validate_emb_dim(batch_res.dimension, batch_res.model)
                     for item, vec in zip(batch, batch_res.vectors, strict=True):
                         batch_vectors[item.asset_id] = vec
@@ -1628,7 +1678,19 @@ class JobManager:
                             await self._finalize_cancelled_reindex_job(ctx, job_id=job_id)
                             return
                         try:
-                            vec, meta = await self._model_client.embed_text(item.text)
+                            if target_protocol == "vllm_multimodal":
+                                mm_item = await build_asset_multimodal_embedding_item(ctx, item)
+                                vec, meta = await self._model_client.embed_multimodal_item(
+                                    mm_item,
+                                    is_query=False,
+                                    task="assets",
+                                )
+                            else:
+                                vec, meta = await self._model_client.embed_text(
+                                    item.text,
+                                    is_query=False,
+                                    task="assets",
+                                )
                             _validate_emb_dim(meta.dimension, meta.model)
                             batch_vectors[item.asset_id] = vec
                         except ConflictError:
@@ -1649,6 +1711,7 @@ class JobManager:
                     cur_errors: list[dict[str, Any]] = batch_errors,
                     cur_dim: int | None = target_dim,
                     cur_model: str = target_model,
+                    cur_protocol: EmbeddingProtocol = target_protocol,
                     prev_done: int = done_count,
                     prev_failed: int = failed_count,
                     prev_asset_done: int = asset_done_count,
@@ -1656,13 +1719,19 @@ class JobManager:
                     now = utc_now_iso()
                     written = 0
                     if cur_vectors and cur_dim is not None:
-                        _ensure_recreated_sync(conn, cur_dim=cur_dim, cur_model=cur_model)
+                        _ensure_recreated_sync(
+                            conn,
+                            cur_dim=cur_dim,
+                            cur_model=cur_model,
+                            cur_protocol=cur_protocol,
+                        )
                         written = upsert_asset_vectors_sync(
                             conn,
                             vectors_by_asset_id=cur_vectors,
                             delete_ids=[],
                             embedding_dim=cur_dim,
                             embedding_model=cur_model,
+                            embedding_protocol=cur_protocol,
                         )
                         vec_ids = list(cur_vectors.keys())
                         placeholders = ", ".join("?" for _ in vec_ids)
@@ -1779,12 +1848,14 @@ class JobManager:
         job_id: str,
         embedding_dim: int,
         embedding_model: str,
+        embedding_protocol: EmbeddingProtocol = "openai_compatible",
     ) -> None:
         now = utc_now_iso()
         recreate_vector_tables_sync(
             conn,
             embedding_dim=embedding_dim,
             embedding_model=embedding_model,
+            embedding_protocol=embedding_protocol,
         )
         conn.execute(
             """

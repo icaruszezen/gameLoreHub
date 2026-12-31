@@ -8,11 +8,13 @@ from typing import Any
 from app.db.global_db import GlobalDatabase
 from app.schemas.settings import (
     EmbeddingConfigResponse,
+    EmbeddingProtocol,
     ModelSettingsResponse,
     ModelSettingsUpdateRequest,
     PreferencesResponse,
     PreferencesUpdateRequest,
     RerankConfigResponse,
+    RerankProtocol,
     ThemeMode,
     VlmConfigResponse,
 )
@@ -25,10 +27,12 @@ PREFERENCES_SETTING_KEY = "preferences"
 class RawEmbeddingConfig:
     """Internal unmasked Embedding configuration."""
 
+    protocol: EmbeddingProtocol = "openai_compatible"
     base_url: str = ""
     api_key: str = ""
     model: str = ""
     dimensions: int | None = None
+    concurrency: int = 8
 
 
 @dataclass(slots=True)
@@ -46,6 +50,7 @@ class RawRerankConfig:
     """Internal unmasked Rerank configuration."""
 
     enabled: bool = False
+    protocol: RerankProtocol = "standard"
     base_url: str = ""
     api_key: str = ""
     model: str = ""
@@ -74,10 +79,12 @@ def mask_api_key(secret: str) -> str:
 def _default_models_dict() -> dict[str, Any]:
     return {
         "embedding": {
+            "protocol": "openai_compatible",
             "baseUrl": "",
             "apiKey": "",
             "model": "",
             "dimensions": None,
+            "concurrency": 8,
         },
         "vlm": {
             "baseUrl": "",
@@ -87,6 +94,7 @@ def _default_models_dict() -> dict[str, Any]:
         },
         "rerank": {
             "enabled": False,
+            "protocol": "standard",
             "baseUrl": "",
             "apiKey": "",
             "model": "",
@@ -123,15 +131,37 @@ class SettingsService:
         raw_dim = emb.get("dimensions")
         dimensions = int(raw_dim) if isinstance(raw_dim, int) and raw_dim > 0 else None
 
+        raw_emb_proto = emb.get("protocol")
+        emb_protocol: EmbeddingProtocol = (
+            raw_emb_proto
+            if raw_emb_proto in ("openai_compatible", "vllm_multimodal")
+            else "openai_compatible"
+        )
+        raw_emb_conc = emb.get("concurrency")
+        emb_concurrency = (
+            int(raw_emb_conc)
+            if isinstance(raw_emb_conc, int) and 1 <= raw_emb_conc <= 16
+            else 8
+        )
+
         raw_conc = vlm.get("concurrency")
         concurrency = int(raw_conc) if isinstance(raw_conc, int) and 1 <= raw_conc <= 16 else 2
 
+        raw_rerank_proto = rerank.get("protocol")
+        rerank_protocol: RerankProtocol = (
+            raw_rerank_proto
+            if raw_rerank_proto in ("standard", "vllm_multimodal")
+            else "standard"
+        )
+
         return RawModelsConfig(
             embedding=RawEmbeddingConfig(
+                protocol=emb_protocol,
                 base_url=str(emb.get("baseUrl") or ""),
                 api_key=str(emb.get("apiKey") or ""),
                 model=str(emb.get("model") or ""),
                 dimensions=dimensions,
+                concurrency=emb_concurrency,
             ),
             vlm=RawVlmConfig(
                 base_url=str(vlm.get("baseUrl") or ""),
@@ -141,6 +171,7 @@ class SettingsService:
             ),
             rerank=RawRerankConfig(
                 enabled=bool(rerank.get("enabled", False)),
+                protocol=rerank_protocol,
                 base_url=str(rerank.get("baseUrl") or ""),
                 api_key=str(rerank.get("apiKey") or ""),
                 model=str(rerank.get("model") or ""),
@@ -169,10 +200,12 @@ class SettingsService:
                 else payload.embedding.apiKey
             )
             merged["embedding"] = {
+                "protocol": payload.embedding.protocol,
                 "baseUrl": payload.embedding.baseUrl,
                 "apiKey": api_key,
                 "model": payload.embedding.model,
                 "dimensions": payload.embedding.dimensions,
+                "concurrency": payload.embedding.concurrency,
             }
 
         if payload.vlm is not None:
@@ -198,6 +231,7 @@ class SettingsService:
             )
             merged["rerank"] = {
                 "enabled": payload.rerank.enabled,
+                "protocol": payload.rerank.protocol,
                 "baseUrl": payload.rerank.baseUrl,
                 "apiKey": api_key,
                 "model": payload.rerank.model,
@@ -232,9 +266,11 @@ class SettingsService:
         rerank = raw.rerank
         return ModelSettingsResponse(
             embedding=EmbeddingConfigResponse(
+                protocol=emb.protocol,
                 baseUrl=emb.base_url,
                 model=emb.model,
                 dimensions=emb.dimensions,
+                concurrency=emb.concurrency,
                 apiKeyMasked=mask_api_key(emb.api_key),
                 hasApiKey=bool(emb.api_key),
                 isConfigured=bool(emb.base_url and emb.model),
@@ -249,6 +285,7 @@ class SettingsService:
             ),
             rerank=RerankConfigResponse(
                 enabled=rerank.enabled,
+                protocol=rerank.protocol,
                 baseUrl=rerank.base_url,
                 model=rerank.model,
                 apiKeyMasked=mask_api_key(rerank.api_key),

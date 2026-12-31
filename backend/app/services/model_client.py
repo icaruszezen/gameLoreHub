@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 
 from app.errors import AppError, BadRequestError
+from app.schemas.settings import EmbeddingProtocol
 from app.services.image_processing import encode_image_data_uri
 from app.services.settings_service import (
     RawEmbeddingConfig,
@@ -23,9 +25,42 @@ from app.services.settings_service import (
 
 logger = logging.getLogger("gamelorehub.model_client")
 
-DEFAULT_EMBEDDING_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
+DEFAULT_EMBEDDING_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 DEFAULT_VLM_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
-DEFAULT_RERANK_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=20.0, pool=10.0)
+DEFAULT_RERANK_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+
+EmbeddingTask = Literal["lore", "assets", "general"]
+RerankTask = Literal["lore", "assets"]
+
+MAX_MULTIMODAL_EMBEDDING_IMAGES = 4
+MAX_MULTIMODAL_RERANK_DOC_CHARS = 3000
+MAX_MULTIMODAL_RERANK_ASSET_TEXT_CHARS = 1500
+
+EMBEDDING_QUERY_INSTRUCTIONS: dict[EmbeddingTask, str] = {
+    "lore": (
+        "Given a search query about a game's worldview, characters, or storyline, "
+        "retrieve relevant lore documents."
+    ),
+    "assets": (
+        "Given a search query describing game characters, scenes, props, or visual details, "
+        "retrieve relevant reference images and captions."
+    ),
+    "general": (
+        "Given a Chinese or English search query, retrieve relevant game lore documents "
+        "or visual reference images."
+    ),
+}
+
+RERANK_INSTRUCTIONS: dict[RerankTask, str] = {
+    "lore": (
+        "Given a search query about a game's worldview, characters, or storyline, "
+        "retrieve the most relevant lore passages that directly answer it."
+    ),
+    "assets": (
+        "Given a search query describing game characters, scenes, props, or visual details, "
+        "retrieve the most relevant reference images and descriptions."
+    ),
+}
 
 MAX_CAPTION_LENGTH = 4000
 MAX_VLM_SUGGESTED_TAGS = 8
@@ -96,12 +131,29 @@ class UpstreamModelError(AppError):
 
 @dataclass(frozen=True, slots=True)
 class EmbeddingBatchResult:
-    """Validated embedding vectors returned by an OpenAI-compatible /embeddings call."""
+    """Validated embedding vectors returned by an OpenAI-compatible or vLLM /embeddings call."""
 
     vectors: list[list[float]]
     dimension: int
     model: str
     configured_dimensions: int | None
+    protocol: EmbeddingProtocol = "openai_compatible"
+
+
+@dataclass(frozen=True, slots=True)
+class MultimodalEmbeddingItem:
+    """Single text, image, or image+text unit submitted to the Embedding model."""
+
+    text: str | None = None
+    image_data_uris: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MultimodalRerankDocument:
+    """Single text or image+text candidate document submitted to a multimodal Rerank model."""
+
+    text: str | None = None
+    image_data_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +206,30 @@ def build_model_endpoint(
         if path.endswith(suffix):
             return cleaned
     return f"{cleaned}{default_suffix}"
+
+
+def build_embedding_endpoint(
+    base_url: str,
+    *,
+    protocol: EmbeddingProtocol = "openai_compatible",
+) -> str:
+    """Build the Embedding endpoint URL, supporting root http://host:port for vLLM multimodal."""
+    cleaned = base_url.rstrip("/")
+    path = urlparse(cleaned).path.rstrip("/")
+    if path.endswith("/embeddings"):
+        return cleaned
+    if protocol == "vllm_multimodal" and not path:
+        return f"{cleaned}/v1/embeddings"
+    return f"{cleaned}/embeddings"
+
+
+def build_rerank_endpoint(base_url: str) -> str:
+    """Build the Rerank endpoint URL supporting /rerank, /v1/rerank, and DashScope /text-rerank."""
+    return build_model_endpoint(
+        base_url,
+        "/rerank",
+        terminal_suffixes=("/rerank", "/text-rerank"),
+    )
 
 
 def _extract_upstream_error_detail(response: httpx.Response) -> str:
@@ -428,8 +504,9 @@ class ModelClientService:
         query: str,
         documents: list[str],
         top_n: int,
+        task: RerankTask = "lore",
     ) -> RerankBatchResult:
-        """Rerank candidate documents via OpenAI/SiliconFlow /rerank or DashScope /text-rerank."""
+        """Rerank text candidate documents via standard /rerank, DashScope /text-rerank, or vLLM."""
         cleaned_query = query.strip()
         if not cleaned_query:
             raise BadRequestError("Rerank 查询文本不能为空", code="EMPTY_RERANK_QUERY")
@@ -437,11 +514,7 @@ class ModelClientService:
             return RerankBatchResult(results=[], model="")
 
         cfg = await self.get_rerank_config()
-        endpoint = build_model_endpoint(
-            cfg.base_url,
-            "/rerank",
-            terminal_suffixes=("/rerank", "/text-rerank"),
-        )
+        endpoint = build_rerank_endpoint(cfg.base_url)
         effective_top_n = max(1, min(top_n, len(documents)))
 
         if urlparse(endpoint).path.rstrip("/").endswith("/text-rerank"):
@@ -456,12 +529,20 @@ class ModelClientService:
                 },
             }
         else:
+            prepared_docs = (
+                [doc[:MAX_MULTIMODAL_RERANK_DOC_CHARS] for doc in documents]
+                if cfg.protocol == "vllm_multimodal"
+                else documents
+            )
             body = {
                 "model": cfg.model,
                 "query": cleaned_query,
-                "documents": documents,
+                "documents": prepared_docs,
                 "top_n": effective_top_n,
+                "return_documents": False,
             }
+            if cfg.protocol == "vllm_multimodal":
+                body["chat_template_kwargs"] = {"instruction": RERANK_INSTRUCTIONS[task]}
 
         response = await self._post_json(
             target="rerank",
@@ -483,20 +564,112 @@ class ModelClientService:
         items = self._extract_rerank_results(payload, document_count=len(documents))
         return RerankBatchResult(results=items[:effective_top_n], model=cfg.model)
 
-    async def embed_texts(self, texts: list[str]) -> EmbeddingBatchResult:
-        """Generate embedding vectors for one or more texts via OpenAI-compatible /embeddings."""
-        if not texts:
-            raise BadRequestError("向量化输入文本不能为空", code="EMPTY_EMBEDDING_INPUT")
-        cleaned_texts = [t.strip() for t in texts]
-        if any(not t for t in cleaned_texts):
-            raise BadRequestError("向量化输入中包含空文本", code="EMPTY_EMBEDDING_INPUT")
+    async def rerank_multimodal_documents(
+        self,
+        *,
+        query: str,
+        documents: list[MultimodalRerankDocument],
+        top_n: int,
+        task: RerankTask = "assets",
+    ) -> RerankBatchResult:
+        """Rerank image+text multimodal candidates via vLLM Qwen3-VL-Reranker /rerank."""
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            raise BadRequestError("Rerank 查询文本不能为空", code="EMPTY_RERANK_QUERY")
+        if not documents:
+            return RerankBatchResult(results=[], model="")
+
+        cfg = await self.get_rerank_config()
+        if cfg.protocol != "vllm_multimodal":
+            raise BadRequestError(
+                "当前 Rerank 协议为纯文本标准模式，不支持多模态图文精排",
+                code="RERANK_PROTOCOL_NOT_MULTIMODAL",
+            )
+
+        endpoint = build_rerank_endpoint(cfg.base_url)
+        effective_top_n = max(1, min(top_n, len(documents)))
+
+        encoded_docs: list[str | dict[str, Any]] = []
+        for doc in documents:
+            cleaned_text = (
+                doc.text.strip()[:MAX_MULTIMODAL_RERANK_ASSET_TEXT_CHARS]
+                if doc.text and doc.text.strip()
+                else ""
+            )
+            if doc.image_data_uri:
+                content: list[dict[str, Any]] = [
+                    {"type": "image_url", "image_url": {"url": doc.image_data_uri}}
+                ]
+                if cleaned_text:
+                    content.append({"type": "text", "text": cleaned_text})
+                encoded_docs.append({"content": content})
+            elif cleaned_text:
+                encoded_docs.append(cleaned_text)
+            else:
+                encoded_docs.append(" ")
+
+        body: dict[str, Any] = {
+            "model": cfg.model,
+            "query": cleaned_query,
+            "documents": encoded_docs,
+            "top_n": effective_top_n,
+            "return_documents": False,
+            "chat_template_kwargs": {"instruction": RERANK_INSTRUCTIONS[task]},
+        }
+
+        response = await self._post_json(
+            target="rerank",
+            endpoint=endpoint,
+            api_key=cfg.api_key,
+            body=body,
+            timeout=self._rerank_timeout,
+        )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise UpstreamModelError(
+                "Rerank 上游响应不是合法的 JSON 格式",
+                code="INVALID_MODEL_RESPONSE",
+                details={"endpoint": endpoint, "model": cfg.model},
+            ) from exc
+
+        items = self._extract_rerank_results(payload, document_count=len(documents))
+        return RerankBatchResult(results=items[:effective_top_n], model=cfg.model)
+
+    async def embed_items(
+        self,
+        items: list[MultimodalEmbeddingItem],
+        *,
+        is_query: bool = False,
+        task: EmbeddingTask = "general",
+    ) -> EmbeddingBatchResult:
+        """Generate embedding vectors via OpenAI /embeddings or vLLM multimodal messages."""
+        if not items:
+            raise BadRequestError("向量化输入不能为空", code="EMPTY_EMBEDDING_INPUT")
 
         cfg = await self.get_embedding_config()
-        endpoint = build_model_endpoint(
-            cfg.base_url,
-            "/embeddings",
-            terminal_suffixes=("/embeddings",),
-        )
+        endpoint = build_embedding_endpoint(cfg.base_url, protocol=cfg.protocol)
+
+        if cfg.protocol == "vllm_multimodal":
+            return await self._embed_items_vllm_multimodal(
+                cfg=cfg,
+                endpoint=endpoint,
+                items=items,
+                is_query=is_query,
+                task=task,
+            )
+
+        cleaned_texts: list[str] = []
+        for item in items:
+            cleaned = (item.text or "").strip()
+            if not cleaned:
+                raise BadRequestError(
+                    "当前 Embedding 协议为纯文本模式，向量化输入中包含空文本",
+                    code="EMPTY_EMBEDDING_INPUT",
+                )
+            cleaned_texts.append(cleaned)
+
         body: dict[str, Any] = {
             "model": cfg.model,
             "input": cleaned_texts if len(cleaned_texts) > 1 else cleaned_texts[0],
@@ -528,11 +701,141 @@ class ModelClientService:
             dimension=dimension,
             model=cfg.model,
             configured_dimensions=cfg.dimensions,
+            protocol=cfg.protocol,
         )
 
-    async def embed_text(self, text: str) -> tuple[list[float], EmbeddingBatchResult]:
+    async def _embed_items_vllm_multimodal(
+        self,
+        *,
+        cfg: RawEmbeddingConfig,
+        endpoint: str,
+        items: list[MultimodalEmbeddingItem],
+        is_query: bool,
+        task: EmbeddingTask,
+    ) -> EmbeddingBatchResult:
+        """Dispatch single-item `messages` embedding requests concurrently for vLLM batching."""
+        instruction = EMBEDDING_QUERY_INSTRUCTIONS[task]
+        payloads: list[dict[str, Any]] = []
+        for item in items:
+            content: list[dict[str, Any]] = []
+            for uri in item.image_data_uris[:MAX_MULTIMODAL_EMBEDDING_IMAGES]:
+                cleaned_uri = uri.strip()
+                if cleaned_uri:
+                    content.append({"type": "image_url", "image_url": {"url": cleaned_uri}})
+            cleaned_text = (item.text or "").strip()
+            if cleaned_text:
+                final_text = (
+                    f"Instruct: {instruction}\nQuery: {cleaned_text}"
+                    if is_query
+                    else cleaned_text
+                )
+                content.append({"type": "text", "text": final_text})
+            if not content:
+                raise BadRequestError(
+                    "多模态向量化输入不能为空（文本与图片不可同时为空）",
+                    code="EMPTY_EMBEDDING_INPUT",
+                )
+            body: dict[str, Any] = {
+                "model": cfg.model,
+                "messages": [{"role": "user", "content": content}],
+                "encoding_format": "float",
+            }
+            if cfg.dimensions is not None:
+                body["dimensions"] = cfg.dimensions
+            payloads.append(body)
+
+        concurrency = max(1, min(16, cfg.concurrency))
+        semaphore = asyncio.Semaphore(concurrency)
+        headers = _build_headers(cfg.api_key)
+        limits = httpx.Limits(
+            max_connections=max(16, concurrency + 4),
+            max_keepalive_connections=max(16, concurrency),
+        )
+
+        async with httpx.AsyncClient(
+            timeout=self._embedding_timeout,
+            transport=self._transport,
+            follow_redirects=True,
+            limits=limits,
+        ) as client:
+
+            async def _call_one(body: dict[str, Any]) -> list[float]:
+                async with semaphore:
+                    response = await self._post_json_with_client(
+                        client=client,
+                        target="embedding",
+                        endpoint=endpoint,
+                        headers=headers,
+                        body=body,
+                    )
+                try:
+                    resp_payload = response.json()
+                except ValueError as exc:
+                    raise UpstreamModelError(
+                        "Embedding 上游响应不是合法的 JSON 格式",
+                        code="INVALID_MODEL_RESPONSE",
+                        details={"endpoint": endpoint, "model": cfg.model},
+                    ) from exc
+                vecs = self._extract_embedding_vectors(resp_payload, expected_count=1)
+                return vecs[0]
+
+            vectors = list(await asyncio.gather(*(_call_one(p) for p in payloads)))
+
+        expected_dim = len(vectors[0])
+        for vec in vectors[1:]:
+            if len(vec) != expected_dim:
+                raise UpstreamModelError(
+                    f"同批次返回的 Embedding 向量维度不一致（{expected_dim} vs {len(vec)}）",
+                    code="INVALID_MODEL_RESPONSE",
+                )
+
+        return EmbeddingBatchResult(
+            vectors=vectors,
+            dimension=expected_dim,
+            model=cfg.model,
+            configured_dimensions=cfg.dimensions,
+            protocol=cfg.protocol,
+        )
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        is_query: bool = False,
+        task: EmbeddingTask = "general",
+    ) -> EmbeddingBatchResult:
+        """Generate embedding vectors for one or more texts."""
+        if not texts:
+            raise BadRequestError("向量化输入文本不能为空", code="EMPTY_EMBEDDING_INPUT")
+        cleaned_texts = [t.strip() for t in texts]
+        if any(not t for t in cleaned_texts):
+            raise BadRequestError("向量化输入中包含空文本", code="EMPTY_EMBEDDING_INPUT")
+        return await self.embed_items(
+            [MultimodalEmbeddingItem(text=t) for t in cleaned_texts],
+            is_query=is_query,
+            task=task,
+        )
+
+    async def embed_text(
+        self,
+        text: str,
+        *,
+        is_query: bool = False,
+        task: EmbeddingTask = "general",
+    ) -> tuple[list[float], EmbeddingBatchResult]:
         """Generate a single embedding vector and return (vector, batch_meta)."""
-        result = await self.embed_texts([text])
+        result = await self.embed_texts([text], is_query=is_query, task=task)
+        return result.vectors[0], result
+
+    async def embed_multimodal_item(
+        self,
+        item: MultimodalEmbeddingItem,
+        *,
+        is_query: bool = False,
+        task: EmbeddingTask = "assets",
+    ) -> tuple[list[float], EmbeddingBatchResult]:
+        """Generate a single multimodal embedding vector and return (vector, batch_meta)."""
+        result = await self.embed_items([item], is_query=is_query, task=task)
         return result.vectors[0], result
 
     async def caption_image(
@@ -611,17 +914,34 @@ class ModelClientService:
         timeout: httpx.Timeout,
     ) -> httpx.Response:
         headers = _build_headers(api_key)
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            transport=self._transport,
+            follow_redirects=True,
+        ) as client:
+            return await self._post_json_with_client(
+                client=client,
+                target=target,
+                endpoint=endpoint,
+                headers=headers,
+                body=body,
+            )
+
+    async def _post_json_with_client(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        target: str,
+        endpoint: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+    ) -> httpx.Response:
         try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                transport=self._transport,
-                follow_redirects=True,
-            ) as client:
-                response = await client.post(endpoint, headers=headers, json=body)
+            response = await client.post(endpoint, headers=headers, json=body)
         except httpx.TimeoutException as exc:
             logger.warning("Model request timeout: target=%s endpoint=%s", target, endpoint)
             raise UpstreamModelError(
-                f"请求 {target.upper()} 上游模型服务超时，请检查网络连通性或模型负载",
+                f"请求 {target.upper()} 上游模型服务超时，请检查网络连通性、服务冷启动或模型负载",
                 code="UPSTREAM_TIMEOUT",
                 details={"target": target, "endpoint": endpoint},
             ) from exc

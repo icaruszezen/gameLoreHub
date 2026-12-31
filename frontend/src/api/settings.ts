@@ -2,11 +2,25 @@ import { apiRequest } from './client'
 
 export type ThemeMode = 'light' | 'dark'
 export type ModelTestTarget = 'embedding' | 'vlm' | 'rerank'
+export type EmbeddingProtocol = 'openai_compatible' | 'vllm_multimodal'
+export type RerankProtocol = 'standard' | 'vllm_multimodal'
+
+export const EMBEDDING_PROTOCOL_LABELS: Record<EmbeddingProtocol, string> = {
+  openai_compatible: 'OpenAI 兼容（纯文本）',
+  vllm_multimodal: 'vLLM 多模态（messages）',
+}
+
+export const RERANK_PROTOCOL_LABELS: Record<RerankProtocol, string> = {
+  standard: '标准纯文本重排',
+  vllm_multimodal: 'vLLM 多模态图文重排',
+}
 
 export interface EmbeddingConfigResponse {
+  protocol: EmbeddingProtocol
   baseUrl: string
   model: string
   dimensions: number | null
+  concurrency: number
   apiKeyMasked: string
   hasApiKey: boolean
   isConfigured: boolean
@@ -23,6 +37,7 @@ export interface VlmConfigResponse {
 
 export interface RerankConfigResponse {
   enabled: boolean
+  protocol: RerankProtocol
   baseUrl: string
   model: string
   apiKeyMasked: string
@@ -38,10 +53,12 @@ export interface ModelSettingsResponse {
 }
 
 export interface EmbeddingConfigInput {
+  protocol?: EmbeddingProtocol
   baseUrl: string
   apiKey?: string | null
   model: string
   dimensions?: number | null
+  concurrency?: number
 }
 
 export interface VlmConfigInput {
@@ -53,6 +70,7 @@ export interface VlmConfigInput {
 
 export interface RerankConfigInput {
   enabled: boolean
+  protocol?: RerankProtocol
   baseUrl: string
   apiKey?: string | null
   model: string
@@ -65,6 +83,7 @@ export interface ModelSettingsUpdatePayload {
 }
 
 export interface ModelTestConfigOverride {
+  protocol?: EmbeddingProtocol | RerankProtocol
   baseUrl?: string
   apiKey?: string
   model?: string

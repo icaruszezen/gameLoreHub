@@ -9,6 +9,7 @@ from typing import Any
 
 from app.db.game_context import GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
+from app.db.knowledge_schema import evaluate_vector_index_status
 from app.db.sqlite_utils import utc_now_iso
 from app.errors import BadRequestError, NotFoundError
 from app.schemas.entities import UUID_LOWER_RE
@@ -19,9 +20,9 @@ from app.schemas.games import (
     GameResponse,
     GameStatsResponse,
     GameUpdateRequest,
-    IndexStatus,
 )
-from app.services.settings_service import SettingsService
+from app.schemas.settings import EmbeddingProtocol
+from app.services.settings_service import RawEmbeddingConfig, SettingsService
 
 logger = logging.getLogger("gamelorehub.game_service")
 
@@ -44,11 +45,13 @@ class GameService:
         """List all registered games along with per-game knowledge stats."""
         records = await self._global_db.list_games()
         raw_models = await self._settings_service.get_raw_models_config()
-        global_dim = raw_models.embedding.dimensions
 
         items: list[GameResponse] = []
         for record in records:
-            stats = await self._collect_game_stats(record.id, global_dim=global_dim)
+            stats = await self._collect_game_stats(
+                record.id,
+                global_embedding=raw_models.embedding,
+            )
             items.append(self._to_response(record, stats))
         return GameListResponse(items=items, total=len(items))
 
@@ -70,6 +73,7 @@ class GameService:
         raw_models = await self._settings_service.get_raw_models_config()
         global_dim = raw_models.embedding.dimensions
         global_model = raw_models.embedding.model or None
+        global_protocol = raw_models.embedding.protocol
 
         # Register first so slug uniqueness conflicts fail cleanly before creating files.
         await self._global_db.insert_game(record)
@@ -79,12 +83,16 @@ class GameService:
                 game_name=record.name,
                 embedding_model=global_model,
                 embedding_dim=global_dim,
+                embedding_protocol=global_protocol,
             )
         except Exception:
             await self._global_db.delete_game(game_id)
             raise
 
-        stats = await self._collect_game_stats(game_id, global_dim=global_dim)
+        stats = await self._collect_game_stats(
+            game_id,
+            global_embedding=raw_models.embedding,
+        )
         return self._to_response(record, stats)
 
     async def get_game(self, game_id: str) -> GameResponse:
@@ -100,7 +108,7 @@ class GameService:
         raw_models = await self._settings_service.get_raw_models_config()
         stats = await self._collect_game_stats(
             safe_id,
-            global_dim=raw_models.embedding.dimensions,
+            global_embedding=raw_models.embedding,
         )
         return self._to_response(record, stats)
 
@@ -173,7 +181,7 @@ class GameService:
         raw_models = await self._settings_service.get_raw_models_config()
         stats = await self._collect_game_stats(
             safe_id,
-            global_dim=raw_models.embedding.dimensions,
+            global_embedding=raw_models.embedding,
         )
         return self._to_response(record, stats)
 
@@ -197,13 +205,21 @@ class GameService:
         self,
         game_id: str,
         *,
-        global_dim: int | None,
+        global_embedding: RawEmbeddingConfig,
     ) -> GameStatsResponse:
+        global_dim = global_embedding.dimensions
+        global_model = global_embedding.model.strip() or None
+        global_protocol: EmbeddingProtocol | None = (
+            global_embedding.protocol if global_model else None
+        )
+
         if not self._context_manager.storage_exists(game_id):
             return GameStatsResponse(
                 storageReady=False,
                 indexStatus="missing",
                 globalEmbeddingDim=global_dim,
+                globalEmbeddingModel=global_model,
+                globalEmbeddingProtocol=global_protocol,
             )
 
         try:
@@ -215,15 +231,16 @@ class GameService:
                 storageReady=False,
                 indexStatus="missing",
                 globalEmbeddingDim=global_dim,
+                globalEmbeddingModel=global_model,
+                globalEmbeddingProtocol=global_protocol,
             )
 
-        index_status: IndexStatus
-        if raw_stats.embedding_dim is None or not raw_stats.vector_tables_ready:
-            index_status = "uninitialized"
-        elif global_dim is not None and raw_stats.embedding_dim != global_dim:
-            index_status = "dim_mismatch"
-        else:
-            index_status = "ready"
+        evaluation = evaluate_vector_index_status(
+            raw_stats,
+            global_dim=global_dim,
+            global_model=global_model,
+            global_protocol=global_protocol,
+        )
 
         return GameStatsResponse(
             entityCount=raw_stats.entity_count,
@@ -231,10 +248,14 @@ class GameService:
             chunkCount=raw_stats.chunk_count,
             assetCount=raw_stats.asset_count,
             storageReady=True,
-            indexStatus=index_status,
+            indexStatus=evaluation.index_status,
+            indexMismatchReason=evaluation.mismatch_reason,
             embeddingModel=raw_stats.embedding_model,
+            embeddingProtocol=evaluation.effective_game_protocol,
             embeddingDim=raw_stats.embedding_dim,
             globalEmbeddingDim=global_dim,
+            globalEmbeddingModel=global_model,
+            globalEmbeddingProtocol=global_protocol,
         )
 
     @staticmethod

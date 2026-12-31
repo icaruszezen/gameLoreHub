@@ -8,6 +8,9 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ModelTestTarget = Literal["embedding", "vlm", "rerank"]
+EmbeddingProtocol = Literal["openai_compatible", "vllm_multimodal"]
+RerankProtocol = Literal["standard", "vllm_multimodal"]
+ModelProtocolOverride = Literal["openai_compatible", "vllm_multimodal", "standard"]
 ThemeMode = Literal["light", "dark"]
 
 
@@ -23,14 +26,16 @@ def normalize_base_url(value: str) -> str:
 
 
 class EmbeddingConfigInput(BaseModel):
-    """Writable OpenAI-compatible embedding model configuration."""
+    """Writable OpenAI-compatible or vLLM multimodal embedding model configuration."""
 
     model_config = ConfigDict(extra="forbid")
 
+    protocol: EmbeddingProtocol = "openai_compatible"
     baseUrl: str = ""
     apiKey: str | None = None
     model: str = ""
     dimensions: int | None = Field(default=None, ge=1, le=65536)
+    concurrency: int = Field(default=8, ge=1, le=16)
 
     @field_validator("baseUrl")
     @classmethod
@@ -80,6 +85,7 @@ class RerankConfigInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
+    protocol: RerankProtocol = "standard"
     baseUrl: str = ""
     apiKey: str | None = None
     model: str = ""
@@ -119,9 +125,11 @@ class ModelSettingsUpdateRequest(BaseModel):
 class EmbeddingConfigResponse(BaseModel):
     """Masked Embedding model configuration returned to clients."""
 
+    protocol: EmbeddingProtocol = "openai_compatible"
     baseUrl: str
     model: str
     dimensions: int | None
+    concurrency: int = 8
     apiKeyMasked: str
     hasApiKey: bool
     isConfigured: bool
@@ -142,6 +150,7 @@ class RerankConfigResponse(BaseModel):
     """Masked Rerank model configuration returned to clients."""
 
     enabled: bool
+    protocol: RerankProtocol = "standard"
     baseUrl: str
     model: str
     apiKeyMasked: str
@@ -163,6 +172,7 @@ class ModelTestConfigOverride(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    protocol: ModelProtocolOverride | None = None
     baseUrl: str | None = None
     apiKey: str | None = None
     model: str | None = None
@@ -193,6 +203,19 @@ class ModelTestRequest(BaseModel):
 
     target: ModelTestTarget
     config: ModelTestConfigOverride | None = None
+
+    @model_validator(mode="after")
+    def _validate_protocol_for_target(self) -> ModelTestRequest:
+        if self.config is None or self.config.protocol is None:
+            return self
+        proto = self.config.protocol
+        if self.target == "embedding" and proto not in ("openai_compatible", "vllm_multimodal"):
+            raise ValueError(
+                "Embedding 协议仅支持 openai_compatible 或 vllm_multimodal"
+            )
+        if self.target == "rerank" and proto not in ("standard", "vllm_multimodal"):
+            raise ValueError("Rerank 协议仅支持 standard 或 vllm_multimodal")
+        return self
 
 
 class ModelTestResponse(BaseModel):

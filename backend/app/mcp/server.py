@@ -417,7 +417,9 @@ def create_mcp_server(
                     "degradedToFts": response.meta.degradedToFts,
                     "embeddingMismatch": response.meta.embeddingMismatch,
                     "indexStatus": response.meta.indexStatus,
+                    "indexMismatchReason": response.meta.indexMismatchReason,
                     "embeddingModel": response.meta.embeddingModel,
+                    "embeddingProtocol": response.meta.embeddingProtocol,
                     "embeddingDim": response.meta.embeddingDim,
                     "globalEmbeddingDim": response.meta.globalEmbeddingDim,
                     "indexedChunkCount": response.meta.indexedChunkCount,
@@ -560,8 +562,9 @@ def create_mcp_server(
         description=(
             "在指定游戏（gameId）内按画面描述执行以文搜图，并支持按 entityId 与 assetRole 过滤。"
             "返回最匹配的 assetId、分辨率、标签、vlmCaption、关联实体列表以及原图下载相对路径 "
-            "/api/v1/games/{gameId}/assets/{assetId}/file。若向量索引未就绪、未配置 Embedding "
-            "或发生维度不匹配，会显式降级为画面描述/标签/关联实体文本匹配并在 meta 中标明原因。"
+            "/api/v1/games/{gameId}/assets/{assetId}/file。若全局启用了多模态 Rerank，"
+            "默认 useRerank=True 会对候选视觉素材执行图文精排；若向量索引未就绪、未配置 Embedding "
+            "或发生向量空间不一致，会显式降级为画面描述/标签/关联实体文本匹配并在 meta 中标明原因。"
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -571,6 +574,7 @@ def create_mcp_server(
         topK: int = 8,
         entityId: str | None = None,
         assetRole: str | None = None,
+        useRerank: bool = True,
     ) -> dict[str, Any]:
         async def _run() -> dict[str, Any]:
             safe_game_id = validate_game_id(gameId)
@@ -579,6 +583,7 @@ def create_mcp_server(
             cleaned_entity_id = (
                 entityId.strip() if isinstance(entityId, str) and entityId.strip() else None
             )
+            effective_rerank: bool | None = None if useRerank else False
 
             outcome = await search_service.search_assets_with_fallback(
                 safe_game_id,
@@ -586,6 +591,7 @@ def create_mcp_server(
                 top_k=safe_top_k,
                 entity_id=cleaned_entity_id,
                 asset_role=safe_role,
+                use_rerank=effective_rerank,
                 warning_prefix="已",
             )
             return {
@@ -610,6 +616,7 @@ def create_mcp_server(
                         "vlmStatus": hit.asset.vlmStatus,
                         "score": hit.score,
                         "distance": hit.distance,
+                        "rerankScore": hit.rerankScore,
                         "matchMode": hit.matchMode,
                         "matchedTerms": hit.matchedTerms,
                         "filePath": hit.asset.fileUrl,
@@ -629,10 +636,13 @@ def create_mcp_server(
                 ],
                 "meta": {
                     "usedVector": outcome.used_vector,
+                    "usedRerank": outcome.used_rerank,
                     "degradedToLexical": outcome.degraded_to_lexical,
                     "embeddingMismatch": outcome.embedding_mismatch,
                     "indexStatus": outcome.index_status,
+                    "indexMismatchReason": outcome.mismatch_reason,
                     "embeddingModel": outcome.embedding_model,
+                    "embeddingProtocol": outcome.embedding_protocol,
                     "embeddingDim": outcome.embedding_dim,
                     "globalEmbeddingDim": outcome.global_embedding_dim,
                     "indexedAssetCount": outcome.indexed_asset_count,

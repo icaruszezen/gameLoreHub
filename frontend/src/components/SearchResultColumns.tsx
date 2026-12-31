@@ -626,6 +626,11 @@ export function AssetHitsColumn({
         </Space>
 
         <Space size={4} wrap>
+          {meta?.usedAssetRerank ? (
+            <Tag color="processing" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+              图文 Rerank
+            </Tag>
+          ) : null}
           {meta?.usedAssetVector ? (
             <Tag color="success" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
               语义搜图
@@ -682,7 +687,7 @@ export function AssetHitsColumn({
             }
           >
             {hits.map((hit, idx) => {
-              const { asset, score, matchMode, matchedTerms } = hit
+              const { asset, score, rerankScore, matchMode, matchedTerms } = hit
               const isLexical = matchMode === 'lexical'
 
               return (
@@ -707,7 +712,11 @@ export function AssetHitsColumn({
                     />
 
                     <span className="glh-sp-asset-score-badge glh-mono">
-                      {isLexical ? `文本 ${(score * 100).toFixed(0)}%` : `${(score * 100).toFixed(0)}%`}
+                      {rerankScore != null
+                        ? `Rerank ${rerankScore.toFixed(3)}`
+                        : isLexical
+                          ? `文本 ${(score * 100).toFixed(0)}%`
+                          : `${(score * 100).toFixed(0)}%`}
                     </span>
 
                     <Tooltip title="无损大图灯箱预览">

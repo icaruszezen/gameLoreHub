@@ -735,6 +735,8 @@ class DocumentService:
         safe_game_id, _record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
         global_dim = raw_models.embedding.dimensions
+        global_model = raw_models.embedding.model.strip() or None
+        global_protocol = raw_models.embedding.protocol if global_model else None
         cleaned_q = q.strip() if q else ""
         normalized_folder: str | None = None
         if folder_path is not None:
@@ -769,7 +771,12 @@ class DocumentService:
             folders = build_folder_tree(folder_counts)
 
             total_all = sum(category_counts.values())
-            coverage = read_chunk_vector_coverage_sync(conn, global_dim=global_dim)
+            coverage = read_chunk_vector_coverage_sync(
+                conn,
+                global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
+            )
 
             clauses: list[str] = []
             params: list[Any] = []

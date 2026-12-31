@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -18,6 +19,11 @@ from app.errors import BadRequestError
 MAX_IMAGE_PIXELS = 120_000_000
 DEFAULT_VLM_MAX_EDGE = 1024
 DEFAULT_VLM_JPEG_QUALITY = 88
+# Multimodal Embedding/Rerank preprocessing: <=1024px edge AND <=1,000,000 total pixels
+# (strictly under Qwen3-VL-Reranker-8B's 1,003,520 px hard limit even for 1:1 square artwork).
+DEFAULT_MULTIMODAL_MAX_EDGE = 1024
+DEFAULT_MULTIMODAL_MAX_PIXELS = 1_000_000
+DEFAULT_MULTIMODAL_JPEG_QUALITY = 85
 # Mid-gray matte preserves contrast for both bright (e.g. white-haired) and dark silhouettes.
 _VLM_ALPHA_MATTE_RGBA = (128, 128, 128, 255)
 
@@ -217,6 +223,69 @@ def prepare_image_for_vlm(
         except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
             raise BadRequestError(
                 f"无法读取或预处理图片用于 VLM 识别：{exc}",
+                code="INVALID_IMAGE",
+            ) from exc
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_max
+
+
+def prepare_image_for_multimodal(
+    image_path: Path,
+    *,
+    max_edge: int = DEFAULT_MULTIMODAL_MAX_EDGE,
+    max_pixels: int = DEFAULT_MULTIMODAL_MAX_PIXELS,
+    jpeg_quality: int = DEFAULT_MULTIMODAL_JPEG_QUALITY,
+) -> bytes:
+    """Read an asset and encode a <=max_edge & <=max_pixels RGB JPEG for multimodal APIs."""
+    if not image_path.is_file():
+        raise BadRequestError(
+            "原始图片文件不存在，无法执行多模态图像编码",
+            code="ASSET_FILE_NOT_FOUND",
+            details={"path": image_path.name},
+        )
+
+    previous_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        try:
+            with Image.open(image_path) as decoded:
+                if getattr(decoded, "is_animated", False):
+                    decoded.seek(0)
+                decoded.load()
+                oriented = ImageOps.exif_transpose(decoded)
+                width, height = oriented.size
+                if width <= 0 or height <= 0:
+                    raise BadRequestError("图片尺寸无效", code="INVALID_IMAGE")
+
+                rgb = _prepare_for_vlm_rgb(oriented)
+                if max(rgb.size) > max_edge:
+                    rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+                cur_w, cur_h = rgb.size
+                if max_pixels > 0 and cur_w * cur_h > max_pixels:
+                    scale = math.sqrt(max_pixels / float(cur_w * cur_h))
+                    next_w = max(1, int(cur_w * scale))
+                    next_h = max(1, int(cur_h * scale))
+                    while next_w * next_h > max_pixels and (next_w > 1 or next_h > 1):
+                        if next_w >= next_h and next_w > 1:
+                            next_w -= 1
+                        elif next_h > 1:
+                            next_h -= 1
+                    rgb = rgb.resize((next_w, next_h), Image.Resampling.LANCZOS)
+
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=jpeg_quality, optimize=True)
+                return out.getvalue()
+        except BadRequestError:
+            raise
+        except Image.DecompressionBombError as exc:
+            raise BadRequestError(
+                "图片像素尺寸过大，超出安全解析上限",
+                code="IMAGE_TOO_LARGE",
+            ) from exc
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+            raise BadRequestError(
+                f"无法读取或预处理图片用于多模态检索：{exc}",
                 code="INVALID_IMAGE",
             ) from exc
     finally:

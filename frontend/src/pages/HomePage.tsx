@@ -25,10 +25,11 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
-import type {
-  GameCreatePayload,
-  GameItem,
-  GameUpdatePayload,
+import {
+  formatIndexMismatchTitle,
+  type GameCreatePayload,
+  type GameItem,
+  type GameUpdatePayload,
 } from '../api/games'
 import { GameCover } from '../components/GameCover'
 import { GameDeleteModal } from '../components/GameDeleteModal'
@@ -284,9 +285,7 @@ export function HomePage() {
                       </Tooltip>
 
                       {game.stats.indexStatus === 'dim_mismatch' ? (
-                        <Tooltip
-                          title={`索引维度 ${game.stats.embeddingDim ?? '-'} 与全局 ${game.stats.globalEmbeddingDim ?? '-'} 不一致`}
-                        >
+                        <Tooltip title={formatIndexMismatchTitle(game.stats)}>
                           <Tag
                             color="warning"
                             icon={
@@ -299,7 +298,7 @@ export function HomePage() {
                             }
                             style={{ marginInlineEnd: 0, flexShrink: 0 }}
                           >
-                            维度待重建
+                            索引待重建
                           </Tag>
                         </Tooltip>
                       ) : game.stats.indexStatus === 'missing' ? (

@@ -1177,7 +1177,7 @@ export function KnowledgePage() {
                     </Text>
                     {docIndexStatus === 'dim_mismatch' ? (
                       <Tag color="warning" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
-                        维度冲突
+                        索引待重建
                       </Tag>
                     ) : unindexedChunkCount > 0 ? (
                       <Tag variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>

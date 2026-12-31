@@ -9,7 +9,8 @@ import type {
   EntityType,
   VlmStatus,
 } from './entities'
-import type { IndexStatus } from './games'
+import type { IndexMismatchReason, IndexStatus } from './games'
+import type { EmbeddingProtocol } from './settings'
 
 export type SearchMode = 'all' | 'lore' | 'entities' | 'assets'
 
@@ -102,17 +103,23 @@ export interface AssetSearchHit {
   asset: AssetItem
   score: number
   distance: number
+  rerankScore?: number | null
   matchMode: AssetMatchMode
   matchedTerms: string[]
 }
 
 export interface SearchMeta {
   usedRerank: boolean
+  usedAssetRerank?: boolean
   embeddingMismatch: boolean
   indexStatus: IndexStatus
+  indexMismatchReason?: IndexMismatchReason | null
   embeddingModel: string | null
+  embeddingProtocol?: EmbeddingProtocol | null
   embeddingDim: number | null
   globalEmbeddingDim: number | null
+  globalEmbeddingModel?: string | null
+  globalEmbeddingProtocol?: EmbeddingProtocol | null
   indexedAssetCount: number
   totalAssetCount: number
   indexedChunkCount: number

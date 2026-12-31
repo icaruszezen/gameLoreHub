@@ -7,7 +7,7 @@ import {
   DatabaseZap,
   X,
 } from 'lucide-react'
-import type { GameItem } from '../api/games'
+import { formatIndexMismatchTitle, type GameItem } from '../api/games'
 import {
   isJobActive,
   JOB_STATUS_LABELS,
@@ -182,8 +182,8 @@ export function GlobalReindexBanner({ game }: GlobalReindexBannerProps) {
       <Alert
         type="warning"
         showIcon
-        title={`向量索引维度不匹配（当前游戏 ${game.stats.embeddingDim ?? '?'} 维 / 全局配置 ${game.stats.globalEmbeddingDim ?? '?'} 维）`}
-        description="切换 Embedding 模型或调整向量维度后，语义向量召回与实时同步已暂停（剧情检索自动降级为中文关键词）。点击右侧按钮一键重建当前游戏的剧情切片与视觉素材向量索引。"
+        title={formatIndexMismatchTitle(game.stats)}
+        description="切换 Embedding 模型、协议或调整向量维度后，为避免不同向量空间混写，语义向量召回与实时同步已暂停（剧情检索自动降级为中文关键词）。点击右侧按钮一键重建当前游戏的剧情切片与视觉素材向量索引。"
         action={
           <Button
             size="small"

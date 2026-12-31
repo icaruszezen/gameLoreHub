@@ -31,16 +31,21 @@ import {
   Server,
 } from 'lucide-react'
 import { ApiError } from '../api/client'
+import { formatIndexMismatchTag } from '../api/games'
 import { fetchHealth, type HealthResponse } from '../api/health'
 import { isJobActive } from '../api/jobs'
 import {
+  EMBEDDING_PROTOCOL_LABELS,
   getModelSettings,
+  RERANK_PROTOCOL_LABELS,
   testModelConnectivity,
   updateModelSettings,
+  type EmbeddingProtocol,
   type ModelSettingsResponse,
   type ModelTestConfigOverride,
   type ModelTestResponse,
   type ModelTestTarget,
+  type RerankProtocol,
 } from '../api/settings'
 import { useGames } from '../context/gamesContext'
 import { useHeaderActions } from '../context/headerActionsContext'
@@ -61,6 +66,24 @@ interface ProviderPreset {
   value: string
 }
 
+interface EmbeddingPreset {
+  key: string
+  label: string
+  baseUrl: string
+  protocol: EmbeddingProtocol
+  model?: string
+  dimensions?: number
+  concurrency?: number
+}
+
+interface RerankPreset {
+  key: string
+  label: string
+  baseUrl: string
+  protocol: RerankProtocol
+  model?: string
+}
+
 const OPENAI_COMPAT_PRESETS: ProviderPreset[] = [
   { label: 'OpenAI 官方（api.openai.com）', value: 'https://api.openai.com/v1' },
   {
@@ -75,27 +98,84 @@ const OPENAI_COMPAT_PRESETS: ProviderPreset[] = [
   { label: '本地 vLLM（127.0.0.1:8000）', value: 'http://127.0.0.1:8000/v1' },
 ]
 
-const RERANK_PRESETS: ProviderPreset[] = [
+const EMBEDDING_PRESETS: EmbeddingPreset[] = [
   {
+    key: 'vllm-wemm',
+    label: '本地 vLLM 多模态（WeMM-Embedding-9B 模板 · 1024 维）',
+    baseUrl: 'http://127.0.0.1:8001/v1',
+    protocol: 'vllm_multimodal',
+    model: 'WeMM-Embedding-9B',
+    dimensions: 1024,
+    concurrency: 8,
+  },
+  {
+    key: 'openai',
+    label: 'OpenAI 官方（api.openai.com）',
+    baseUrl: 'https://api.openai.com/v1',
+    protocol: 'openai_compatible',
+  },
+  {
+    key: 'siliconflow',
+    label: '硅基流动 SiliconFlow（api.siliconflow.cn）',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    protocol: 'openai_compatible',
+  },
+  {
+    key: 'dashscope',
+    label: '阿里云百炼 DashScope 兼容模式',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    protocol: 'openai_compatible',
+  },
+  {
+    key: 'ollama',
+    label: '本地 Ollama（127.0.0.1:11434）',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    protocol: 'openai_compatible',
+  },
+  {
+    key: 'vllm-openai',
+    label: '本地 vLLM 纯文本兼容（127.0.0.1:8000）',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    protocol: 'openai_compatible',
+  },
+]
+
+const RERANK_PRESETS: RerankPreset[] = [
+  {
+    key: 'vllm-qwen3-vl-reranker',
+    label: '本地 vLLM 多模态（Qwen3-VL-Reranker-8B 模板）',
+    baseUrl: 'http://127.0.0.1:8002',
+    protocol: 'vllm_multimodal',
+    model: 'Qwen3-VL-Reranker-8B',
+  },
+  {
+    key: 'siliconflow',
     label: '硅基流动 SiliconFlow Rerank',
-    value: 'https://api.siliconflow.cn/v1',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    protocol: 'standard',
   },
   {
+    key: 'dashscope',
     label: '阿里云百炼 DashScope text-rerank',
-    value:
+    baseUrl:
       'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+    protocol: 'standard',
   },
   {
-    label: '本地兼容 Rerank 服务（127.0.0.1:8001）',
-    value: 'http://127.0.0.1:8001/v1',
+    key: 'local-standard',
+    label: '本地标准纯文本 Rerank（127.0.0.1:8001）',
+    baseUrl: 'http://127.0.0.1:8001/v1',
+    protocol: 'standard',
   },
 ]
 
 interface EmbeddingFormValues {
+  protocol: EmbeddingProtocol
   baseUrl: string
   apiKey?: string
   model: string
   dimensions?: number | null
+  concurrency: number
 }
 
 interface VlmFormValues {
@@ -107,6 +187,7 @@ interface VlmFormValues {
 
 interface RerankFormValues {
   enabled: boolean
+  protocol: RerankProtocol
   baseUrl: string
   apiKey?: string
   model: string
@@ -251,7 +332,11 @@ export function SettingsPage() {
   const [rerankForm] = Form.useForm<RerankFormValues>()
 
   const rerankEnabled = Form.useWatch('enabled', rerankForm) ?? false
+  const watchedEmbeddingProtocol: EmbeddingProtocol =
+    Form.useWatch('protocol', embeddingForm) ?? 'openai_compatible'
   const watchedEmbeddingDimensions = Form.useWatch('dimensions', embeddingForm)
+  const watchedRerankProtocol: RerankProtocol =
+    Form.useWatch('protocol', rerankForm) ?? 'standard'
 
   const [settings, setSettings] = useState<ModelSettingsResponse | null>(null)
   const [loadingSettings, setLoadingSettings] = useState(true)
@@ -340,10 +425,12 @@ export function SettingsPage() {
   useEffect(() => {
     if (!embeddingSettings) return
     embeddingForm.setFieldsValue({
+      protocol: embeddingSettings.protocol ?? 'openai_compatible',
       baseUrl: embeddingSettings.baseUrl,
       apiKey: '',
       model: embeddingSettings.model,
       dimensions: embeddingSettings.dimensions,
+      concurrency: embeddingSettings.concurrency ?? 8,
     })
   }, [embeddingSettings, embeddingForm])
 
@@ -361,6 +448,7 @@ export function SettingsPage() {
     if (!rerankSettings) return
     rerankForm.setFieldsValue({
       enabled: rerankSettings.enabled,
+      protocol: rerankSettings.protocol ?? 'standard',
       baseUrl: rerankSettings.baseUrl,
       apiKey: '',
       model: rerankSettings.model,
@@ -424,9 +512,11 @@ export function SettingsPage() {
     try {
       const updated = await updateModelSettings({
         embedding: {
+          protocol: values.protocol ?? 'openai_compatible',
           baseUrl: values.baseUrl.trim(),
           model: values.model.trim(),
           dimensions: values.dimensions ?? null,
+          concurrency: values.concurrency ?? 8,
           ...(apiKey !== undefined ? { apiKey } : {}),
         },
       })
@@ -504,6 +594,7 @@ export function SettingsPage() {
       const updated = await updateModelSettings({
         rerank: {
           enabled: Boolean(values.enabled),
+          protocol: values.protocol ?? 'standard',
           baseUrl: values.baseUrl?.trim() ?? '',
           model: values.model?.trim() ?? '',
           ...(apiKey !== undefined ? { apiKey } : {}),
@@ -539,6 +630,7 @@ export function SettingsPage() {
       const values = embeddingForm.getFieldsValue()
       const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.embedding)
       configOverride = {
+        protocol: values.protocol ?? 'openai_compatible',
         baseUrl: values.baseUrl?.trim() ?? '',
         model: values.model?.trim() ?? '',
         dimensions: values.dimensions ?? null,
@@ -570,6 +662,7 @@ export function SettingsPage() {
       }
       const apiKey = resolveApiKeyInput(values.apiKey, clearKeyFlags.rerank)
       configOverride = {
+        protocol: values.protocol ?? 'standard',
         baseUrl: values.baseUrl.trim(),
         model: values.model.trim(),
         ...(apiKey !== undefined ? { apiKey } : {}),
@@ -673,6 +766,7 @@ export function SettingsPage() {
                 settings?.embedding.isConfigured ? (
                   <Tag color="success" style={{ marginInlineEnd: 0 }}>
                     已配置
+                    {settings.embedding.protocol === 'vllm_multimodal' ? ' · 多模态' : ''}
                     {settings.embedding.dimensions
                       ? ` · ${settings.embedding.dimensions} 维`
                       : ''}
@@ -683,7 +777,7 @@ export function SettingsPage() {
               }
             >
               <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
-                用于剧情切片与视觉素材语义描述的向量化写入与检索。支持先点击「测试连接」自动探测实测维度，再保存落盘。
+                用于剧情切片与视觉素材的向量化写入与检索。支持 OpenAI 兼容纯文本接口与本地 vLLM 多模态 <Text code>messages</Text> 接口；可先点击「测试连接与维度探测」再保存落盘。
               </Paragraph>
 
               <Form
@@ -691,18 +785,60 @@ export function SettingsPage() {
                 layout="vertical"
                 requiredMark="optional"
               >
-                <Form.Item label="快捷填入常见兼容端点（可选）">
-                  <Select
-                    allowClear
-                    placeholder="选择服务商自动填充下方 Base URL，仍可自由修改"
-                    options={OPENAI_COMPAT_PRESETS}
-                    onChange={(val?: string) => {
-                      if (val) {
-                        embeddingForm.setFieldValue('baseUrl', val)
+                <Row gutter={16}>
+                  <Col xs={24} md={12}>
+                    <Form.Item label="快捷填入端点模板（可选）">
+                      <Select
+                        allowClear
+                        placeholder="选择预设自动填充协议、地址与推荐参数，仍可自由修改"
+                        options={EMBEDDING_PRESETS.map((p) => ({
+                          value: p.key,
+                          label: p.label,
+                        }))}
+                        onChange={(presetKey?: string) => {
+                          if (!presetKey) return
+                          const preset = EMBEDDING_PRESETS.find((p) => p.key === presetKey)
+                          if (!preset) return
+                          embeddingForm.setFieldsValue({
+                            protocol: preset.protocol,
+                            baseUrl: preset.baseUrl,
+                            ...(preset.model ? { model: preset.model } : {}),
+                            ...(preset.dimensions !== undefined
+                              ? { dimensions: preset.dimensions }
+                              : {}),
+                            ...(preset.concurrency !== undefined
+                              ? { concurrency: preset.concurrency }
+                              : {}),
+                          })
+                        }}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item
+                      name="protocol"
+                      label="调用协议模式"
+                      extra={
+                        watchedEmbeddingProtocol === 'vllm_multimodal'
+                          ? '纯文本与图片严格统一走 messages；上传新图无需 VLM 即可直接入库多模态向量。'
+                          : '标准 OpenAI /v1/embeddings 批量 input 纯文本协议。'
                       }
-                    }}
-                  />
-                </Form.Item>
+                    >
+                      <Select<EmbeddingProtocol>
+                        options={[
+                          {
+                            value: 'openai_compatible',
+                            label: EMBEDDING_PROTOCOL_LABELS.openai_compatible,
+                          },
+                          {
+                            value: 'vllm_multimodal',
+                            label: EMBEDDING_PROTOCOL_LABELS.vllm_multimodal,
+                          },
+                        ]}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
 
                 <Row gutter={16}>
                   <Col xs={24} md={14}>
@@ -715,7 +851,11 @@ export function SettingsPage() {
                       ]}
                     >
                       <Input
-                        placeholder="https://api.openai.com/v1"
+                        placeholder={
+                          watchedEmbeddingProtocol === 'vllm_multimodal'
+                            ? 'http://127.0.0.1:8001 或 http://127.0.0.1:8001/v1'
+                            : 'https://api.openai.com/v1'
+                        }
                         className="glh-mono"
                       />
                     </Form.Item>
@@ -729,7 +869,11 @@ export function SettingsPage() {
                       ]}
                     >
                       <Input
-                        placeholder="例如：text-embedding-3-small / BAAI/bge-m3"
+                        placeholder={
+                          watchedEmbeddingProtocol === 'vllm_multimodal'
+                            ? '例如：WeMM-Embedding-9B'
+                            : '例如：text-embedding-3-small / BAAI/bge-m3'
+                        }
                         className="glh-mono"
                       />
                     </Form.Item>
@@ -737,7 +881,7 @@ export function SettingsPage() {
                 </Row>
 
                 <Row gutter={16}>
-                  <Col xs={24} md={14}>
+                  <Col xs={24} md={watchedEmbeddingProtocol === 'vllm_multimodal' ? 10 : 14}>
                     <Form.Item
                       name="apiKey"
                       label="API Key"
@@ -786,11 +930,15 @@ export function SettingsPage() {
                     </Form.Item>
                   </Col>
 
-                  <Col xs={24} md={10}>
+                  <Col xs={24} md={watchedEmbeddingProtocol === 'vllm_multimodal' ? 7 : 10}>
                     <Form.Item
                       name="dimensions"
                       label="向量维度（Dimensions，可选）"
-                      extra="留空时点击「测试连接」将自动探测并回填。"
+                      extra={
+                        watchedEmbeddingProtocol === 'vllm_multimodal'
+                          ? '支持 MRL 降维（推荐 1024），留空则探测自动回填。'
+                          : '留空时点击「测试连接」将自动探测并回填。'
+                      }
                       rules={[
                         {
                           type: 'number',
@@ -805,10 +953,36 @@ export function SettingsPage() {
                         min={1}
                         max={65536}
                         precision={0}
-                        placeholder="例如：1536 或 1024"
+                        placeholder="例如：1024 或 1536"
                       />
                     </Form.Item>
                   </Col>
+
+                  {watchedEmbeddingProtocol === 'vllm_multimodal' ? (
+                    <Col xs={24} md={7}>
+                      <Form.Item
+                        name="concurrency"
+                        label="批量建库并发数（1 ~ 16）"
+                        extra="推荐 8 ~ 16，配合 vLLM Continuous Batching 提速。"
+                        rules={[
+                          { required: true, message: '请设置并发数' },
+                          {
+                            type: 'number',
+                            min: 1,
+                            max: 16,
+                            message: '并发数需在 1 ~ 16 之间',
+                          },
+                        ]}
+                      >
+                        <InputNumber
+                          style={{ width: '100%' }}
+                          min={1}
+                          max={16}
+                          precision={0}
+                        />
+                      </Form.Item>
+                    </Col>
+                  ) : null}
                 </Row>
 
                 <Space size={10} wrap>
@@ -848,14 +1022,14 @@ export function SettingsPage() {
                     title={
                       <Space size={8} wrap>
                         <span>
-                          检测到 {mismatchedGames.length} 个游戏项目的向量维度与当前全局配置不一致
+                          检测到 {mismatchedGames.length} 个游戏项目的向量索引与当前全局 Embedding 配置不一致
                         </span>
                       </Space>
                     }
                     description={
                       <div className="glh-settings-mismatch-box">
                         <Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginBottom: 8 }}>
-                          修改 Embedding 模型或维度后，受影响游戏的语义检索需重建向量索引（剧情切片 + 视觉素材）以恢复一致。
+                          修改 Embedding 模型、协议或向量维度后，为避免不同向量空间混写，受影响游戏需重建向量索引（剧情切片 + 视觉素材）以恢复一致。
                         </Text>
                         <div className="glh-settings-mismatch-list">
                           {mismatchedGames.map((gameItem) => {
@@ -869,7 +1043,7 @@ export function SettingsPage() {
                                     {gameItem.name}
                                   </Text>
                                   <Tag variant="outlined" className="glh-mono" style={{ marginInlineEnd: 0, fontSize: 11.5 }}>
-                                    {gameItem.stats.embeddingDim ?? '?'} 维 → {gameItem.stats.globalEmbeddingDim ?? '?'} 维
+                                    {formatIndexMismatchTag(gameItem.stats)}
                                   </Tag>
                                   <Text type="secondary" style={{ fontSize: 12 }}>
                                     {gameItem.stats.chunkCount} 切片 · {gameItem.stats.assetCount} 素材
@@ -1102,7 +1276,9 @@ export function SettingsPage() {
                   >
                     {rerankEnabled
                       ? settings?.rerank.isConfigured
-                        ? '已启用'
+                        ? settings.rerank.protocol === 'vllm_multimodal'
+                          ? '已启用 · 多模态'
+                          : '已启用'
                         : '待完善配置'
                       : '已关闭'}
                   </Tag>
@@ -1125,7 +1301,7 @@ export function SettingsPage() {
               }
             >
               <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
-                启用后，文本混合检索会在 FTS5 + 向量 RRF 融合后的 Top-20 候选切片上追加语义精排，提升长剧情问句的命中精度。
+                启用后，文本混合检索会在 FTS5 + 向量 RRF 融合后的 Top-20 候选切片上追加精排；选择「vLLM 多模态图文重排」时，还会同步对 Top-20 视觉参考素材执行图文精排。
               </Paragraph>
 
               <Form form={rerankForm} layout="vertical" requiredMark="optional">
@@ -1133,18 +1309,54 @@ export function SettingsPage() {
                   <Switch />
                 </Form.Item>
 
-                <Form.Item label="快捷填入常见兼容端点（可选）">
-                  <Select
-                    allowClear
-                    placeholder="选择服务商自动填充下方 Base URL，仍可自由修改"
-                    options={RERANK_PRESETS}
-                    onChange={(val?: string) => {
-                      if (val) {
-                        rerankForm.setFieldValue('baseUrl', val)
+                <Row gutter={16}>
+                  <Col xs={24} md={12}>
+                    <Form.Item label="快捷填入端点模板（可选）">
+                      <Select
+                        allowClear
+                        placeholder="选择预设自动填充协议、地址与模型名，仍可自由修改"
+                        options={RERANK_PRESETS.map((p) => ({
+                          value: p.key,
+                          label: p.label,
+                        }))}
+                        onChange={(presetKey?: string) => {
+                          if (!presetKey) return
+                          const preset = RERANK_PRESETS.find((p) => p.key === presetKey)
+                          if (!preset) return
+                          rerankForm.setFieldsValue({
+                            protocol: preset.protocol,
+                            baseUrl: preset.baseUrl,
+                            ...(preset.model ? { model: preset.model } : {}),
+                          })
+                        }}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item
+                      name="protocol"
+                      label="重排协议模式"
+                      extra={
+                        watchedRerankProtocol === 'vllm_multimodal'
+                          ? '支持剧情文本与 Top-20 图文素材联合精排（自动控图 ≤1024px / 100 万像素，return_documents=false）。'
+                          : '标准纯文本重排（仅作用于剧情切片，兼容 Jina / Cohere / SiliconFlow / 百炼）。'
                       }
-                    }}
-                  />
-                </Form.Item>
+                    >
+                      <Select<RerankProtocol>
+                        options={[
+                          {
+                            value: 'standard',
+                            label: RERANK_PROTOCOL_LABELS.standard,
+                          },
+                          {
+                            value: 'vllm_multimodal',
+                            label: RERANK_PROTOCOL_LABELS.vllm_multimodal,
+                          },
+                        ]}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
 
                 <Row gutter={16}>
                   <Col xs={24} md={14}>
@@ -1161,7 +1373,11 @@ export function SettingsPage() {
                       ]}
                     >
                       <Input
-                        placeholder="https://api.siliconflow.cn/v1"
+                        placeholder={
+                          watchedRerankProtocol === 'vllm_multimodal'
+                            ? 'http://127.0.0.1:8002'
+                            : 'https://api.siliconflow.cn/v1'
+                        }
                         className="glh-mono"
                       />
                     </Form.Item>
@@ -1179,7 +1395,11 @@ export function SettingsPage() {
                       ]}
                     >
                       <Input
-                        placeholder="例如：BAAI/bge-reranker-v2-m3"
+                        placeholder={
+                          watchedRerankProtocol === 'vllm_multimodal'
+                            ? '例如：Qwen3-VL-Reranker-8B'
+                            : '例如：BAAI/bge-reranker-v2-m3'
+                        }
                         className="glh-mono"
                       />
                     </Form.Item>

@@ -48,6 +48,7 @@ from app.schemas.entities import (
 )
 from app.schemas.games import DeleteResultResponse
 from app.schemas.jobs import JobResponse, VlmBatchRequest
+from app.schemas.settings import EmbeddingProtocol
 from app.services.asset_vector_service import (
     AssetVectorService,
     delete_asset_vectors_sync,
@@ -509,6 +510,17 @@ class AssetService:
 
         vector_sync: VectorSyncResponse | None = None
         if self._vector_service is not None:
+            is_multimodal_embedding = False
+            if self._settings_service is not None:
+                raw_models = await self._settings_service.get_raw_models_config()
+                is_multimodal_embedding = (
+                    raw_models.embedding.protocol == "vllm_multimodal"
+                    and bool(
+                        raw_models.embedding.base_url.strip()
+                        and raw_models.embedding.model.strip()
+                    )
+                )
+
             sync_ids: list[str] = []
             seen_sync: set[str] = set()
             for item in results:
@@ -521,7 +533,8 @@ class AssetService:
                     (
                         item.status == "created"
                         and (
-                            bool(item.asset.tags)
+                            is_multimodal_embedding
+                            or bool(item.asset.tags)
                             or item.bindingAdded
                             or bool(item.asset.vlmCaption.strip())
                         )
@@ -774,9 +787,13 @@ class AssetService:
         cleaned_tag = tag.strip().casefold() if tag and tag.strip() else None
         cleaned_q = q.strip().casefold() if q and q.strip() else None
         global_dim: int | None = None
+        global_model: str | None = None
+        global_protocol: EmbeddingProtocol | None = None
         if self._settings_service is not None:
             raw_models = await self._settings_service.get_raw_models_config()
             global_dim = raw_models.embedding.dimensions
+            global_model = raw_models.embedding.model.strip() or None
+            global_protocol = raw_models.embedding.protocol if global_model else None
 
         return await ctx.run_read(
             lambda conn: self._list_assets_sync(
@@ -784,6 +801,8 @@ class AssetService:
                 game_id=safe_game_id,
                 game_cover_asset_id=game_record.cover_asset_id,
                 global_dim=global_dim,
+                global_model=global_model,
+                global_protocol=global_protocol,
                 filter_unassigned=filter_unassigned,
                 entity_id=safe_entity_id,
                 asset_role=asset_role,
@@ -1501,6 +1520,8 @@ class AssetService:
         game_id: str,
         game_cover_asset_id: str | None,
         global_dim: int | None,
+        global_model: str | None = None,
+        global_protocol: EmbeddingProtocol | None = None,
         filter_unassigned: bool,
         entity_id: str | None,
         asset_role: AssetRole | None,
@@ -1656,7 +1677,12 @@ class AssetService:
             for row in page_rows
         ]
 
-        coverage = read_asset_vector_coverage_sync(conn, global_dim=global_dim)
+        coverage = read_asset_vector_coverage_sync(
+            conn,
+            global_dim=global_dim,
+            global_model=global_model,
+            global_protocol=global_protocol,
+        )
         return AssetListResponse(
             items=items,
             total=total,

@@ -11,14 +11,17 @@ import sqlite_vec
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
 from app.db.knowledge_schema import (
+    KnowledgeStats,
     ensure_vector_tables_sync,
+    evaluate_vector_index_status,
     read_knowledge_stats_sync,
 )
 from app.db.sqlite_utils import utc_now_iso
 from app.errors import AppError, ConflictError, NotFoundError
 from app.schemas.assets import VectorSyncResponse
 from app.schemas.documents import ChunkEmbeddingStatus
-from app.schemas.games import IndexStatus
+from app.schemas.games import IndexMismatchReason, IndexStatus
+from app.schemas.settings import EmbeddingProtocol
 from app.services.model_client import ModelClientService, ModelNotConfiguredError
 from app.services.text_segmentation import build_chunk_index_text, segment_text_for_fts
 
@@ -48,9 +51,14 @@ class ChunkVectorCoverage:
     pending_chunk_count: int
     error_chunk_count: int
     index_status: IndexStatus
+    mismatch_reason: IndexMismatchReason | None
+    mismatch_message: str | None
     embedding_model: str | None
+    embedding_protocol: EmbeddingProtocol | None
     embedding_dim: int | None
     global_embedding_dim: int | None
+    global_embedding_model: str | None
+    global_embedding_protocol: EmbeddingProtocol | None
 
 
 def has_chunks_vec_table_sync(conn: sqlite3.Connection) -> bool:
@@ -162,8 +170,9 @@ def upsert_chunk_vectors_sync(
     delete_ids: list[str],
     embedding_dim: int,
     embedding_model: str | None,
+    embedding_protocol: EmbeddingProtocol | None = None,
 ) -> int:
-    """Upsert chunk vectors into chunks_vec with strict dimension validation and orphan guard."""
+    """Upsert chunk vectors into chunks_vec with strict vector space validation & orphan guard."""
     if delete_ids:
         delete_chunk_vectors_sync(conn, delete_ids)
 
@@ -172,14 +181,28 @@ def upsert_chunk_vectors_sync(
 
     stats = read_knowledge_stats_sync(conn)
     if stats.vector_tables_ready and stats.embedding_dim is not None:
-        if stats.embedding_dim != embedding_dim:
+        evaluation = evaluate_vector_index_status(
+            stats,
+            global_dim=embedding_dim,
+            global_model=embedding_model,
+            global_protocol=embedding_protocol,
+        )
+        if evaluation.index_status == "dim_mismatch":
             raise ConflictError(
-                f"当前游戏向量索引维度为 {stats.embedding_dim}，与当前 Embedding 返回维度 "
-                f"{embedding_dim} 不一致，请先点击「一键重建向量索引」",
+                evaluation.mismatch_message
+                or (
+                    f"当前游戏向量索引维度为 {stats.embedding_dim}，与当前 Embedding 返回维度 "
+                    f"{embedding_dim} 不一致，请先点击「一键重建向量索引」"
+                ),
                 code="EMBEDDING_DIM_MISMATCH",
                 details={
+                    "reason": evaluation.mismatch_reason,
                     "gameDim": stats.embedding_dim,
                     "actualDim": embedding_dim,
+                    "gameModel": stats.embedding_model,
+                    "actualModel": embedding_model,
+                    "gameProtocol": evaluation.effective_game_protocol,
+                    "actualProtocol": embedding_protocol,
                 },
             )
     else:
@@ -187,6 +210,7 @@ def upsert_chunk_vectors_sync(
             conn,
             embedding_dim=embedding_dim,
             embedding_model=embedding_model,
+            embedding_protocol=embedding_protocol,
         )
 
     candidate_ids = list(vectors_by_chunk_id.keys())
@@ -297,16 +321,17 @@ def read_chunk_vector_coverage_sync(
     conn: sqlite3.Connection,
     *,
     global_dim: int | None,
+    global_model: str | None = None,
+    global_protocol: EmbeddingProtocol | None = None,
 ) -> ChunkVectorCoverage:
-    """Compute vector index readiness, dim status, and chunk indexing coverage."""
+    """Compute vector index readiness, consistency status, and chunk indexing coverage."""
     stats = read_knowledge_stats_sync(conn)
-
-    if stats.embedding_dim is None or not stats.vector_tables_ready:
-        index_status: IndexStatus = "uninitialized"
-    elif global_dim is not None and stats.embedding_dim != global_dim:
-        index_status = "dim_mismatch"
-    else:
-        index_status = "ready"
+    evaluation = evaluate_vector_index_status(
+        stats,
+        global_dim=global_dim,
+        global_model=global_model,
+        global_protocol=global_protocol,
+    )
 
     indexed_count = 0
     if has_chunks_vec_table_sync(conn):
@@ -335,10 +360,17 @@ def read_chunk_vector_coverage_sync(
         total_chunk_count=stats.chunk_count,
         pending_chunk_count=pending_count,
         error_chunk_count=error_count,
-        index_status=index_status,
+        index_status=evaluation.index_status,
+        mismatch_reason=evaluation.mismatch_reason,
+        mismatch_message=evaluation.mismatch_message,
         embedding_model=stats.embedding_model,
+        embedding_protocol=evaluation.effective_game_protocol,
         embedding_dim=stats.embedding_dim,
         global_embedding_dim=global_dim,
+        global_embedding_model=(global_model.strip() or None) if global_model else None,
+        global_embedding_protocol=(
+            global_protocol if (global_model and global_model.strip()) else None
+        ),
     )
 
 
@@ -460,12 +492,14 @@ class LoreVectorService:
         ctx: GameContext,
         unique_ids: list[str],
     ) -> VectorSyncResponse:
-        def _load(conn: sqlite3.Connection) -> tuple[list[ChunkVectorInput], int | None, bool]:
+        def _load(conn: sqlite3.Connection) -> tuple[list[ChunkVectorInput], KnowledgeStats]:
             stats = read_knowledge_stats_sync(conn)
             inputs = load_chunk_vector_inputs_sync(conn, chunk_ids=unique_ids)
-            return inputs, stats.embedding_dim, stats.vector_tables_ready
+            return inputs, stats
 
-        inputs, game_dim, tables_ready = await ctx.run_read(_load)
+        inputs, stats = await ctx.run_read(_load)
+        game_dim = stats.embedding_dim
+        tables_ready = stats.vector_tables_ready
         found_ids = {item.chunk_id for item in inputs}
         to_embed = [item for item in inputs if item.text]
         to_delete = [item.chunk_id for item in inputs if not item.text]
@@ -481,25 +515,36 @@ class LoreVectorService:
                 skippedCount=len(unique_ids),
             )
 
-        # Fail fast on unconfigured Embedding or known dimension mismatch before upstream calls.
+        # Fail fast on unconfigured Embedding or vector space mismatch before upstream calls.
         emb_cfg = await self._model_client.get_embedding_config()
-        if tables_ready and game_dim is not None and emb_cfg.dimensions is not None:
-            if emb_cfg.dimensions != game_dim:
-                raise ConflictError(
-                    f"当前游戏向量索引维度（{game_dim}）与全局 Embedding 配置维度"
-                    f"（{emb_cfg.dimensions}）不一致，请先点击「一键重建向量索引」",
-                    code="EMBEDDING_DIM_MISMATCH",
-                    details={
-                        "gameDim": game_dim,
-                        "globalDim": emb_cfg.dimensions,
-                    },
-                )
+        precheck = evaluate_vector_index_status(
+            stats,
+            global_dim=emb_cfg.dimensions,
+            global_model=emb_cfg.model,
+            global_protocol=emb_cfg.protocol,
+        )
+        if precheck.index_status == "dim_mismatch":
+            raise ConflictError(
+                precheck.mismatch_message
+                or "当前游戏向量索引与全局 Embedding 配置不一致，请先点击「一键重建向量索引」",
+                code="EMBEDDING_DIM_MISMATCH",
+                details={
+                    "reason": precheck.mismatch_reason,
+                    "gameDim": game_dim,
+                    "globalDim": emb_cfg.dimensions,
+                    "gameModel": stats.embedding_model,
+                    "globalModel": emb_cfg.model,
+                    "gameProtocol": precheck.effective_game_protocol,
+                    "globalProtocol": emb_cfg.protocol,
+                },
+            )
 
         vectors_by_chunk_id: dict[str, list[float]] = {}
         failed_ids: list[str] = []
         first_item_error: AppError | None = None
         actual_dim: int | None = None
         actual_model: str = emb_cfg.model
+        actual_protocol: EmbeddingProtocol = emb_cfg.protocol
 
         def _validate_dim(dim: int) -> None:
             nonlocal actual_dim
@@ -509,7 +554,7 @@ class LoreVectorService:
                 raise ConflictError(
                     f"Embedding 响应维度发生漂移（{actual_dim} vs {dim}）",
                     code="EMBEDDING_DIM_MISMATCH",
-                    details={"expectedDim": actual_dim, "actualDim": dim},
+                    details={"reason": "dim", "expectedDim": actual_dim, "actualDim": dim},
                 )
             if tables_ready and game_dim is not None and dim != game_dim:
                 raise ConflictError(
@@ -517,6 +562,7 @@ class LoreVectorService:
                     f"请先点击「一键重建向量索引」",
                     code="EMBEDDING_DIM_MISMATCH",
                     details={
+                        "reason": "dim",
                         "gameDim": game_dim,
                         "globalDim": emb_cfg.dimensions,
                         "actualDim": dim,
@@ -528,18 +574,25 @@ class LoreVectorService:
                     f"{dim} 维，请在「模型与系统设置」中核对并探测维度后重试",
                     code="EMBEDDING_DIM_MISMATCH",
                     details={
+                        "reason": "dim",
                         "gameDim": None,
                         "globalDim": emb_cfg.dimensions,
                         "actualDim": dim,
                     },
                 )
 
-        for start in range(0, len(to_embed), CHUNK_EMBEDDING_BATCH_SIZE):
-            batch = to_embed[start : start + CHUNK_EMBEDDING_BATCH_SIZE]
+        batch_size = max(CHUNK_EMBEDDING_BATCH_SIZE, emb_cfg.concurrency)
+        for start in range(0, len(to_embed), batch_size):
+            batch = to_embed[start : start + batch_size]
             try:
-                batch_res = await self._model_client.embed_texts([item.text for item in batch])
+                batch_res = await self._model_client.embed_texts(
+                    [item.text for item in batch],
+                    is_query=False,
+                    task="lore",
+                )
                 _validate_dim(batch_res.dimension)
                 actual_model = batch_res.model
+                actual_protocol = batch_res.protocol
                 for item, vector in zip(batch, batch_res.vectors, strict=True):
                     vectors_by_chunk_id[item.chunk_id] = vector
             except ConflictError:
@@ -553,9 +606,14 @@ class LoreVectorService:
                 # Fallback per chunk so one bad item doesn't discard sibling embeddings.
                 for item in batch:
                     try:
-                        vec, meta = await self._model_client.embed_text(item.text)
+                        vec, meta = await self._model_client.embed_text(
+                            item.text,
+                            is_query=False,
+                            task="lore",
+                        )
                         _validate_dim(meta.dimension)
                         actual_model = meta.model
+                        actual_protocol = meta.protocol
                         vectors_by_chunk_id[item.chunk_id] = vec
                     except ConflictError:
                         raise
@@ -573,6 +631,7 @@ class LoreVectorService:
                     delete_ids=to_delete,
                     embedding_dim=actual_dim,
                     embedding_model=actual_model,
+                    embedding_protocol=actual_protocol,
                 )
             )
         elif to_delete:

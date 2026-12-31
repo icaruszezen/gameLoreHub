@@ -17,7 +17,8 @@ from app.schemas.entities import (
     EntityType,
     VlmStatus,
 )
-from app.schemas.games import IndexStatus
+from app.schemas.games import IndexMismatchReason, IndexStatus
+from app.schemas.settings import EmbeddingProtocol
 
 SearchMode = Literal["all", "lore", "entities", "assets"]
 DocumentCategory = Literal[
@@ -144,6 +145,7 @@ class AssetSearchHitResponse(BaseModel):
     asset: AssetItemResponse
     score: float
     distance: float
+    rerankScore: float | None = None
     matchMode: AssetMatchMode = "vector"
     matchedTerms: list[str] = Field(default_factory=list)
 
@@ -152,11 +154,16 @@ class SearchMetaResponse(BaseModel):
     """Diagnostic and index-state metadata returned alongside search results."""
 
     usedRerank: bool = False
+    usedAssetRerank: bool = False
     embeddingMismatch: bool = False
     indexStatus: IndexStatus = "uninitialized"
+    indexMismatchReason: IndexMismatchReason | None = None
     embeddingModel: str | None = None
+    embeddingProtocol: EmbeddingProtocol | None = None
     embeddingDim: int | None = None
     globalEmbeddingDim: int | None = None
+    globalEmbeddingModel: str | None = None
+    globalEmbeddingProtocol: EmbeddingProtocol | None = None
     indexedAssetCount: int = 0
     totalAssetCount: int = 0
     indexedChunkCount: int = 0

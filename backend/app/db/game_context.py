@@ -31,6 +31,7 @@ from app.db.sqlite_utils import (
     run_in_transaction,
 )
 from app.errors import BadRequestError, ConflictError, NotFoundError
+from app.schemas.settings import EmbeddingProtocol
 
 logger = logging.getLogger("gamelorehub.game_context")
 
@@ -275,6 +276,7 @@ class GameContext:
         game_name: str,
         embedding_model: str | None = None,
         embedding_dim: int | None = None,
+        embedding_protocol: EmbeddingProtocol | None = None,
     ) -> None:
         """Initialize the game's knowledge.db schema under the per-game write lock."""
         async with self._write_lock:
@@ -289,6 +291,7 @@ class GameContext:
                 game_name,
                 embedding_model,
                 embedding_dim,
+                embedding_protocol,
             )
             self._migrated = True
 
@@ -297,6 +300,7 @@ class GameContext:
         game_name: str,
         embedding_model: str | None,
         embedding_dim: int | None,
+        embedding_protocol: EmbeddingProtocol | None,
     ) -> None:
         if self._write_conn is None:
             self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
@@ -306,6 +310,7 @@ class GameContext:
             game_name=game_name,
             embedding_model=embedding_model,
             embedding_dim=embedding_dim,
+            embedding_protocol=embedding_protocol,
         )
 
     async def update_game_name_meta(self, game_name: str) -> None:
@@ -317,6 +322,7 @@ class GameContext:
         *,
         embedding_dim: int,
         embedding_model: str | None = None,
+        embedding_protocol: EmbeddingProtocol | None = None,
     ) -> None:
         """Create sqlite-vec virtual tables if they were deferred at game creation time."""
         await self.run_write(
@@ -324,6 +330,7 @@ class GameContext:
                 conn,
                 embedding_dim=embedding_dim,
                 embedding_model=embedding_model,
+                embedding_protocol=embedding_protocol,
             )
         )
 
@@ -332,13 +339,15 @@ class GameContext:
         *,
         embedding_dim: int,
         embedding_model: str | None = None,
+        embedding_protocol: EmbeddingProtocol | None = None,
     ) -> None:
-        """Drop and recreate sqlite-vec virtual tables for a new embedding dimension."""
+        """Drop and recreate sqlite-vec virtual tables for a new embedding vector space."""
         await self.run_write(
             lambda conn: recreate_vector_tables_sync(
                 conn,
                 embedding_dim=embedding_dim,
                 embedding_model=embedding_model,
+                embedding_protocol=embedding_protocol,
             )
         )
 
@@ -441,6 +450,7 @@ class GameContextManager:
         game_name: str,
         embedding_model: str | None = None,
         embedding_dim: int | None = None,
+        embedding_protocol: EmbeddingProtocol | None = None,
     ) -> GameContext:
         """Create isolated directories and initialize knowledge.db for a new game."""
         paths = self.resolve_game_paths(game_id)
@@ -463,6 +473,7 @@ class GameContextManager:
                     game_name=game_name,
                     embedding_model=embedding_model,
                     embedding_dim=embedding_dim,
+                    embedding_protocol=embedding_protocol,
                 )
                 self._contexts[game_id] = ctx
                 return ctx

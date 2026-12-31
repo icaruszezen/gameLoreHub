@@ -1136,8 +1136,8 @@ export function AssetsPage() {
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          title={`有 ${unindexedDelta} 张已标注素材尚未写入以文搜图向量索引`}
-          description="若此前在未配置 Embedding 模型时编辑过标签、描述或实体关联，可一键补齐当前游戏全库向量索引。"
+          title={`有 ${unindexedDelta} 张素材尚未写入以文搜图向量索引`}
+          description="若此前在未配置 Embedding 模型或切换为多模态向量前上传/编辑过素材，可一键补齐当前游戏全库向量索引。"
           action={
             <Button
               size="small"
@@ -1181,6 +1181,11 @@ export function AssetsPage() {
                 ? `文本降级检索「${semanticQuery}」`
                 : `语义检索「${semanticQuery}」`}
             </Text>
+            {semanticMeta?.usedAssetRerank ? (
+              <Tag color="processing" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                图文 Rerank
+              </Tag>
+            ) : null}
             {semanticMeta?.assetsDegradedToLexical ? (
               <Tag color="warning" variant="outlined" style={{ marginInlineEnd: 0, fontSize: 11 }}>
                 仅文本降级
@@ -1188,9 +1193,11 @@ export function AssetsPage() {
             ) : null}
             <Text type="secondary" style={{ fontSize: 12.5 }}>
               命中 {semanticHits.length} 张素材（
-              {semanticMeta?.assetsDegradedToLexical
-                ? '按描述/标签/实体文本匹配排序'
-                : `按语义相似度排序${semanticMeta?.embeddingDim ? ` · ${semanticMeta.embeddingDim} 维向量` : ''}`}
+              {semanticMeta?.usedAssetRerank
+                ? '已按多模态图文相关性精排'
+                : semanticMeta?.assetsDegradedToLexical
+                  ? '按描述/标签/实体文本匹配排序'
+                  : `按语义相似度排序${semanticMeta?.embeddingDim ? ` · ${semanticMeta.embeddingDim} 维向量` : ''}`}
               ）
             </Text>
           </Space>
@@ -1398,6 +1405,7 @@ export function AssetsPage() {
               const extraTagsCount = asset.tags.length - visibleTags.length
               const matchedHit = hitByAssetId.get(asset.id)
               const matchScore = matchedHit?.score
+              const matchRerankScore = matchedHit?.rerankScore
               const matchIsLexical = matchedHit?.matchMode === 'lexical'
 
               return (
@@ -1477,7 +1485,9 @@ export function AssetsPage() {
                         >
                           {matchScore !== undefined ? (
                             <span className="glh-asset-stamp glh-asset-stamp--score">
-                              {matchIsLexical ? '文本' : '匹配度'} {Math.round(matchScore * 100)}%
+                              {matchRerankScore != null
+                                ? `Rerank ${matchRerankScore.toFixed(3)}`
+                                : `${matchIsLexical ? '文本' : '匹配度'} ${Math.round(matchScore * 100)}%`}
                             </span>
                           ) : null}
                           {asset.vlmStatus === 'queued' ? (
