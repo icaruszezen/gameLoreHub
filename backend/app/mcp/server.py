@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from mcp import types
@@ -15,7 +18,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import ValidationError
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app import __version__
 from app.config import Settings
 from app.db.game_context import validate_game_id
 from app.errors import AppError, BadRequestError
@@ -55,6 +60,178 @@ _READ_ONLY_ANNOTATIONS = types.ToolAnnotations(
 )
 
 MCP_ENDPOINT_PATH = "/mcp"
+DEFAULT_MCP_MAX_ASSETS_PER_ENTITY = 6
+_SINGLE_LABEL_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _extract_host_and_port(raw_host: str) -> tuple[str, str | None]:
+    cleaned = raw_host.strip().lower()
+    if not cleaned:
+        return "", None
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end == -1:
+            return "", None
+        host = cleaned[1:end]
+        rest = cleaned[end + 1 :]
+        if rest.startswith(":"):
+            return host, rest[1:] or None
+        return host, None
+    if cleaned.count(":") == 1:
+        host, port = cleaned.rsplit(":", 1)
+        return host.rstrip("."), port or None
+    return cleaned.rstrip("."), None
+
+
+def _host_matches_pattern(hostname: str, port: str | None, pattern: str) -> bool:
+    cleaned = pattern.strip().lower()
+    if not cleaned:
+        return False
+    pat_host, pat_port = _extract_host_and_port(cleaned)
+    if not pat_host:
+        return False
+    if pat_port is not None and pat_port != "*" and port != pat_port:
+        return False
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]
+        return hostname.endswith(suffix) and len(hostname) > len(suffix)
+    return hostname == pat_host
+
+
+def is_allowed_mcp_host(
+    raw_host: str,
+    *,
+    allowed_hosts: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Allow loopback, Docker/private LAN hosts, and explicitly configured hosts."""
+    hostname, port = _extract_host_and_port(raw_host)
+    if not hostname:
+        return False
+    for pattern in allowed_hosts:
+        if _host_matches_pattern(hostname, port, pattern):
+            return True
+    if hostname in ("localhost", "127.0.0.1", "::1", "host.docker.internal"):
+        return True
+    if hostname.endswith(".local") or _SINGLE_LABEL_HOST_RE.fullmatch(hostname):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def is_allowed_mcp_origin(
+    raw_origin: str,
+    *,
+    allowed_origins: list[str] | tuple[str, ...] = (),
+    allowed_hosts: list[str] | tuple[str, ...] = (),
+    cors_origins: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Validate optional browser Origin header against local/LAN & configured allowlists."""
+    cleaned = raw_origin.strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    origin_host = parsed.hostname.lower().rstrip(".")
+    try:
+        origin_port = str(parsed.port) if parsed.port is not None else None
+    except ValueError:
+        return False
+
+    for candidate in (*allowed_origins, *cors_origins):
+        cand = candidate.strip()
+        if not cand:
+            continue
+        if cand.endswith(":*"):
+            cp = urlparse(cand[:-2])
+            if (
+                cp.scheme.lower() == scheme
+                and (cp.hostname or "").lower().rstrip(".") == origin_host
+            ):
+                return True
+        else:
+            cp = urlparse(cand)
+            if (
+                cp.scheme.lower() == scheme
+                and (cp.hostname or "").lower().rstrip(".") == origin_host
+                and (str(cp.port) if cp.port is not None else None) == origin_port
+            ):
+                return True
+
+    raw_netloc = f"[{origin_host}]" if ":" in origin_host else origin_host
+    if origin_port:
+        raw_netloc = f"{raw_netloc}:{origin_port}"
+    return is_allowed_mcp_host(raw_netloc, allowed_hosts=allowed_hosts)
+
+
+class _McpHostOriginGuard:
+    """ASGI Host/Origin guard protecting /mcp from DNS rebinding & cross-site browser attacks."""
+
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
+        self._app = app
+        self._settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        host_val = ""
+        origin_val = ""
+        for raw_name, raw_value in scope.get("headers", []):
+            name = raw_name.lower()
+            if name == b"host":
+                host_val = raw_value.decode("latin-1").strip()
+            elif name == b"origin":
+                origin_val = raw_value.decode("latin-1").strip()
+
+        if host_val and not is_allowed_mcp_host(
+            host_val,
+            allowed_hosts=self._settings.mcp_allowed_hosts,
+        ):
+            logger.warning("Blocked /mcp request with disallowed Host header: %s", host_val)
+            await self._send_forbidden(send, "INVALID_HOST", "请求 Host 不在 /mcp 允许白名单内")
+            return
+
+        if origin_val and not is_allowed_mcp_origin(
+            origin_val,
+            allowed_origins=self._settings.mcp_allowed_origins,
+            allowed_hosts=self._settings.mcp_allowed_hosts,
+            cors_origins=self._settings.cors_origins,
+        ):
+            logger.warning("Blocked /mcp request with disallowed Origin header: %s", origin_val)
+            await self._send_forbidden(send, "INVALID_ORIGIN", "请求 Origin 不在 /mcp 允许白名单内")
+            return
+
+        await self._app(scope, receive, send)
+
+    @staticmethod
+    async def _send_forbidden(send: Send, code: str, message: str) -> None:
+        payload = json.dumps(
+            {"error": {"code": code, "message": message, "details": None}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 403,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": payload,
+                "more_body": False,
+            }
+        )
 
 
 def _build_asset_file_path(game_id: str, asset_id: str) -> str:
@@ -65,15 +242,9 @@ def _build_asset_thumb_path(game_id: str, asset_id: str) -> str:
     return f"/api/v1/games/{game_id}/assets/{asset_id}/thumb"
 
 
-def _build_transport_security(settings: Settings) -> TransportSecuritySettings:
-    """Enable localhost DNS rebinding protection only when bound to loopback outside tests."""
-    if settings.env == "test" or settings.host not in ("127.0.0.1", "localhost", "::1"):
-        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
-        allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
-    )
+def _build_transport_security(_settings: Settings) -> TransportSecuritySettings:
+    """Delegate Host/Origin validation to _McpHostOriginGuard for LAN/Docker/custom hosts."""
+    return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
 async def _execute_tool(action: Callable[[], Awaitable[T]]) -> T:
@@ -95,10 +266,21 @@ async def _execute_tool(action: Callable[[], Awaitable[T]]) -> T:
         raise ToolError(f"[INTERNAL_ERROR] MCP 工具执行异常：{exc}") from exc
 
 
-def _validate_top_k(value: int, *, max_value: int = 50, field_name: str = "topK") -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > max_value:
+def _validate_top_k(
+    value: int,
+    *,
+    min_value: int = 1,
+    max_value: int = 50,
+    field_name: str = "topK",
+) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < min_value
+        or value > max_value
+    ):
         raise BadRequestError(
-            f"{field_name} 必须为 1 到 {max_value} 之间的整数",
+            f"{field_name} 必须为 {min_value} 到 {max_value} 之间的整数",
             code="INVALID_PARAMETER",
             details={field_name: value},
         )
@@ -179,8 +361,24 @@ def _serialize_entity_detail(
     detail: EntityDetailResponse,
     *,
     search_hit: EntitySearchHitResponse | None = None,
+    max_assets_per_entity: int = DEFAULT_MCP_MAX_ASSETS_PER_ENTITY,
+    include_extra: bool = True,
 ) -> dict[str, Any]:
-    """Serialize a full entity card with relations and bound visual assets for MCP."""
+    """Serialize an entity card with relations and bounded bound visual assets for MCP."""
+    cover_id = detail.effectiveCoverAssetId
+    prioritized_assets = sorted(
+        detail.assets,
+        key=lambda a: (
+            0 if cover_id and a.assetId == cover_id else 1,
+            0 if a.assetRole == "default_portrait" else 1,
+            a.sortOrder,
+        ),
+    )
+    selected_assets = (
+        prioritized_assets[:max_assets_per_entity] if max_assets_per_entity > 0 else []
+    )
+    assets_truncated = len(detail.assets) > len(selected_assets)
+
     payload: dict[str, Any] = {
         "entityId": detail.id,
         "refUri": build_ref_uri("entity", detail.id),
@@ -192,15 +390,16 @@ def _serialize_entity_detail(
         "summary": detail.summary,
         "personalitySpeech": detail.personalitySpeech,
         "visualAnchor": detail.visualAnchor,
-        "extra": detail.extra,
-        "coverAssetId": detail.effectiveCoverAssetId,
+        "extra": detail.extra if include_extra else {},
+        "coverAssetId": cover_id,
         "coverThumbPath": detail.coverThumbUrl,
         "coverFilePath": (
-            _build_asset_file_path(game_id, detail.effectiveCoverAssetId)
-            if detail.effectiveCoverAssetId
+            _build_asset_file_path(game_id, cover_id)
+            if cover_id
             else None
         ),
         "assetCount": detail.assetCount,
+        "assetsTruncated": assets_truncated,
         "relationCount": detail.relationCount,
         "relations": [
             {
@@ -239,7 +438,7 @@ def _serialize_entity_detail(
                 "filePath": asset.fileUrl,
                 "thumbPath": asset.thumbUrl,
             }
-            for asset in detail.assets
+            for asset in selected_assets
         ],
         "createdAt": detail.createdAt,
         "updatedAt": detail.updatedAt,
@@ -273,6 +472,8 @@ def create_mcp_server(
         stateless_http=True,
         transport_security=_build_transport_security(settings),
     )
+    if getattr(mcp, "_mcp_server", None) is not None:
+        mcp._mcp_server.version = __version__
 
     @mcp.tool(
         name="list_games",
@@ -437,6 +638,9 @@ def create_mcp_server(
             "完整人物关系网以及绑定的视觉素材清单（含 assetId、assetRole、tags、vlmCaption "
             "与原图 API 相对路径 filePath）。支持按 entityIds 精确查、"
             "按 query 智能检索（支持中文分词、别名、视觉锚点与 1 跳关系联查）或按 type 列举。"
+            "默认每个实体最多内联返回 6 张优先素材（封面/默认立绘优先）以防撑爆上下文，"
+            "可通过 maxAssetsPerEntity（0-100）与 includeExtra 按需调节；"
+            "如需查看某实体全部素材请调用 search_assets(entityId=...)。"
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -446,11 +650,19 @@ def create_mcp_server(
         type: str | None = None,
         entityIds: list[str] | None = None,
         limit: int = 20,
+        maxAssetsPerEntity: int = DEFAULT_MCP_MAX_ASSETS_PER_ENTITY,
+        includeExtra: bool = True,
     ) -> dict[str, Any]:
         async def _run() -> dict[str, Any]:
             safe_game_id = validate_game_id(gameId)
             safe_type = _validate_optional_entity_type(type)
             safe_limit = _validate_top_k(limit, max_value=100, field_name="limit")
+            safe_max_assets = _validate_top_k(
+                maxAssetsPerEntity,
+                min_value=0,
+                max_value=100,
+                field_name="maxAssetsPerEntity",
+            )
             cleaned_query = query.strip() if isinstance(query, str) and query.strip() else None
 
             if entityIds is not None:
@@ -471,12 +683,21 @@ def create_mcp_server(
                     matched_total = len(filtered)
                     details = filtered[:safe_limit]
 
-                items = [_serialize_entity_detail(safe_game_id, d) for d in details]
+                items = [
+                    _serialize_entity_detail(
+                        safe_game_id,
+                        d,
+                        max_assets_per_entity=safe_max_assets,
+                        include_extra=includeExtra,
+                    )
+                    for d in details
+                ]
                 return {
                     "gameId": safe_game_id,
                     "query": cleaned_query,
                     "type": safe_type,
                     "limit": safe_limit,
+                    "maxAssetsPerEntity": safe_max_assets,
                     "total": matched_total,
                     "returned": len(items),
                     "truncated": matched_total > len(items),
@@ -502,6 +723,7 @@ def create_mcp_server(
                         "query": cleaned_query,
                         "type": safe_type,
                         "limit": safe_limit,
+                        "maxAssetsPerEntity": safe_max_assets,
                         "total": 0,
                         "returned": 0,
                         "truncated": False,
@@ -521,6 +743,8 @@ def create_mcp_server(
                         safe_game_id,
                         detail,
                         search_hit=hits_by_id.get(detail.id),
+                        max_assets_per_entity=safe_max_assets,
+                        include_extra=includeExtra,
                     )
                     for detail in details
                 ]
@@ -529,6 +753,7 @@ def create_mcp_server(
                     "query": cleaned_query,
                     "type": safe_type,
                     "limit": safe_limit,
+                    "maxAssetsPerEntity": safe_max_assets,
                     "total": matched_total,
                     "returned": len(items),
                     "truncated": matched_total > len(items),
@@ -542,12 +767,21 @@ def create_mcp_server(
                 entity_type=safe_type,
                 limit=safe_limit,
             )
-            items = [_serialize_entity_detail(safe_game_id, d) for d in details]
+            items = [
+                _serialize_entity_detail(
+                    safe_game_id,
+                    d,
+                    max_assets_per_entity=safe_max_assets,
+                    include_extra=includeExtra,
+                )
+                for d in details
+            ]
             return {
                 "gameId": safe_game_id,
                 "query": None,
                 "type": safe_type,
                 "limit": safe_limit,
+                "maxAssetsPerEntity": safe_max_assets,
                 "total": matched_total,
                 "returned": len(items),
                 "truncated": matched_total > len(items),
@@ -717,8 +951,13 @@ def create_mcp_server(
     return mcp
 
 
-def mount_mcp_routes(app: FastAPI, mcp_server: FastMCP) -> None:
-    """Mount FastMCP Streamable HTTP directly on /mcp and /mcp/ without 307 redirects."""
+def mount_mcp_routes(
+    app: FastAPI,
+    mcp_server: FastMCP,
+    *,
+    settings: Settings | None = None,
+) -> None:
+    """Mount FastMCP Streamable HTTP directly on /mcp and /mcp/ with Host/Origin protection."""
     mcp_starlette_app = mcp_server.streamable_http_app()
     asgi_endpoint = None
     for route in mcp_starlette_app.routes:
@@ -728,10 +967,16 @@ def mount_mcp_routes(app: FastAPI, mcp_server: FastMCP) -> None:
     if asgi_endpoint is None:
         raise RuntimeError(f"FastMCP streamable_http_app 未注册 {MCP_ENDPOINT_PATH} 路由")
 
+    guarded_endpoint: ASGIApp = (
+        _McpHostOriginGuard(asgi_endpoint, settings=settings)
+        if settings is not None
+        else asgi_endpoint
+    )
+
     app.router.routes.append(
-        Route(MCP_ENDPOINT_PATH, endpoint=asgi_endpoint, include_in_schema=False)
+        Route(MCP_ENDPOINT_PATH, endpoint=guarded_endpoint, include_in_schema=False)
     )
     app.router.routes.append(
-        Route(f"{MCP_ENDPOINT_PATH}/", endpoint=asgi_endpoint, include_in_schema=False)
+        Route(f"{MCP_ENDPOINT_PATH}/", endpoint=guarded_endpoint, include_in_schema=False)
     )
 

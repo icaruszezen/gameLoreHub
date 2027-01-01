@@ -25,6 +25,24 @@ def normalize_base_url(value: str) -> str:
     return cleaned.rstrip("/")
 
 
+def normalize_url_origin(value: str) -> tuple[str, str, int] | None:
+    """Return canonical (scheme, lower_host, effective_port) for an HTTP(S) URL, or None."""
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, effective_port)
+
+
 class EmbeddingConfigInput(BaseModel):
     """Writable OpenAI-compatible or vLLM multimodal embedding model configuration."""
 
@@ -89,6 +107,7 @@ class RerankConfigInput(BaseModel):
     baseUrl: str = ""
     apiKey: str | None = None
     model: str = ""
+    concurrency: int = Field(default=2, ge=1, le=16)
 
     @field_validator("baseUrl")
     @classmethod
@@ -153,6 +172,7 @@ class RerankConfigResponse(BaseModel):
     protocol: RerankProtocol = "standard"
     baseUrl: str
     model: str
+    concurrency: int = 2
     apiKeyMasked: str
     hasApiKey: bool
     isConfigured: bool

@@ -5,15 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import logging
 import math
 import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, ImageStat, UnidentifiedImageError
 
 from app.errors import BadRequestError
+
+logger = logging.getLogger("gamelorehub.image_processing")
 
 # Guard against decompression bombs while comfortably allowing high-res 8K+ game artwork.
 MAX_IMAGE_PIXELS = 120_000_000
@@ -52,6 +55,54 @@ class ProcessedImage:
     thumb_bytes: bytes
 
 
+def _select_best_animated_frame(decoded: Image.Image) -> None:
+    """Seek an animated image (e.g. cutscene GIF) to its most informative keyframe.
+
+    Avoids blank white/black fade-in frames at index 0 by sampling up to 5 evenly-spaced
+    frames and picking the frame with highest grayscale luminance standard deviation.
+    Frame 0 is kept when it already has >= 90% of the peak contrast score.
+    """
+    if not getattr(decoded, "is_animated", False):
+        return
+    n_frames = int(getattr(decoded, "n_frames", 1) or 1)
+    if n_frames <= 1:
+        decoded.seek(0)
+        return
+
+    raw_indices = [
+        0,
+        n_frames // 4,
+        n_frames // 2,
+        (3 * n_frames) // 4,
+        n_frames - 1,
+    ]
+    sample_indices = list(dict.fromkeys(max(0, min(n_frames - 1, idx)) for idx in raw_indices))
+
+    scores: list[tuple[int, float]] = []
+    for idx in sample_indices:
+        try:
+            decoded.seek(idx)
+            preview = decoded.convert("L")
+            if max(preview.size) > 256:
+                preview.thumbnail((256, 256), Image.Resampling.BILINEAR)
+            stddev = float(ImageStat.Stat(preview).stddev[0])
+            scores.append((idx, stddev))
+        except Exception:
+            continue
+
+    if not scores:
+        decoded.seek(0)
+        return
+
+    best_idx, best_std = max(scores, key=lambda pair: pair[1])
+    frame0_std = next((std for idx, std in scores if idx == 0), 0.0)
+    chosen_idx = 0 if (best_std <= 0.0 or frame0_std >= best_std * 0.90) else best_idx
+    decoded.seek(chosen_idx)
+
+
+def multimodal_cache_filename(asset_id: str) -> str:
+    """Return the per-game mmCache/ filename storing a preprocessed multimodal JPEG."""
+    return f"{asset_id}.jpg"
 def _has_alpha_channel(image: Image.Image) -> bool:
     if image.mode in ("RGBA", "LA", "PA", "RGBa"):
         return True
@@ -118,8 +169,7 @@ def process_image_bytes(raw_bytes: bytes, *, thumb_max_edge: int = 400) -> Proce
         # Second pass: decode pixels, apply EXIF orientation, and generate WebP thumbnail.
         try:
             with Image.open(io.BytesIO(raw_bytes)) as decoded:
-                if getattr(decoded, "is_animated", False):
-                    decoded.seek(0)
+                _select_best_animated_frame(decoded)
                 decoded.load()
                 oriented = ImageOps.exif_transpose(decoded)
                 width, height = oriented.size
@@ -198,8 +248,7 @@ def prepare_image_for_vlm(
     try:
         try:
             with Image.open(image_path) as decoded:
-                if getattr(decoded, "is_animated", False):
-                    decoded.seek(0)
+                _select_best_animated_frame(decoded)
                 decoded.load()
                 oriented = ImageOps.exif_transpose(decoded)
                 width, height = oriented.size
@@ -249,8 +298,7 @@ def prepare_image_for_multimodal(
     try:
         try:
             with Image.open(image_path) as decoded:
-                if getattr(decoded, "is_animated", False):
-                    decoded.seek(0)
+                _select_best_animated_frame(decoded)
                 decoded.load()
                 oriented = ImageOps.exif_transpose(decoded)
                 width, height = oriented.size
@@ -290,6 +338,37 @@ def prepare_image_for_multimodal(
             ) from exc
     finally:
         Image.MAX_IMAGE_PIXELS = previous_max
+
+
+def get_or_create_multimodal_jpeg(
+    image_path: Path,
+    cache_path: Path,
+    *,
+    max_edge: int = DEFAULT_MULTIMODAL_MAX_EDGE,
+    max_pixels: int = DEFAULT_MULTIMODAL_MAX_PIXELS,
+    jpeg_quality: int = DEFAULT_MULTIMODAL_JPEG_QUALITY,
+) -> bytes:
+    """Return cached <=1024px & <=1MP RGB JPEG bytes for multimodal Embedding/Rerank."""
+    try:
+        if cache_path.is_file() and image_path.is_file():
+            cache_stat = cache_path.stat()
+            src_stat = image_path.stat()
+            if cache_stat.st_size > 0 and cache_stat.st_mtime_ns >= src_stat.st_mtime_ns:
+                return cache_path.read_bytes()
+    except OSError:
+        pass
+
+    jpeg_bytes = prepare_image_for_multimodal(
+        image_path,
+        max_edge=max_edge,
+        max_pixels=max_pixels,
+        jpeg_quality=jpeg_quality,
+    )
+    try:
+        write_bytes_atomic(cache_path, jpeg_bytes)
+    except OSError as exc:
+        logger.debug("Ignoring mmCache write error for %s: %s", cache_path.name, exc)
+    return jpeg_bytes
 
 
 def encode_image_data_uri(image_bytes: bytes, *, mime_type: str = "image/jpeg") -> str:

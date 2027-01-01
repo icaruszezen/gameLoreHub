@@ -107,6 +107,15 @@ _MD_LINK_RE = re.compile(
 )
 _WIKI_EMBED_RE = re.compile(r"!\[\[([^\]\n]+)\]\]")
 _WIKI_LINK_RE = re.compile(r"(?<!!)\[\[([^\]\n]+)\]\]")
+# Standalone wiki/docs navigation footer lines left after stripping relative links
+# (e.g. "← 上一篇：静候光临 | 返回进程Ⅳ·旧话导读 | 下一篇：着新墨 →").
+_NAV_FOOTER_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"[←◀<]+\s*上一[篇节章回幕话][：:].*"
+    r"|.*\|\s*下一[篇节章回幕话][：:].*[→▶>]+\s*"
+    r"|返回[^|\n]{1,40}(?:导读|目录|总览|索引)\s*(?:\|\s*下一[篇节章回幕话][：:].*)?"
+    r")\s*$"
+)
 _FILENAME_ONLY_ALT_RE = re.compile(
     r"^(?:Pasted image\s+[\w\- .]+|[\w\-./]+)\.(?:png|jpe?g|webp|gif|bmp|svg|tiff?|avif|ico)$",
     re.IGNORECASE,
@@ -683,6 +692,9 @@ def parse_markdown_text(
             continue
 
         cleaned_line = _clean_markdown_inline_links(line)
+        if _NAV_FOOTER_LINE_RE.match(cleaned_line):
+            idx += 1
+            continue
         buffer.append(cleaned_line)
         cleaned_body_lines.append(cleaned_line)
         idx += 1

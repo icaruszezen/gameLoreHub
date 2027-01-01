@@ -57,6 +57,7 @@ from app.services.asset_vector_service import (
 from app.services.entity_service import validate_entity_id
 from app.services.image_processing import (
     ProcessedImage,
+    multimodal_cache_filename,
     process_image_bytes,
     write_bytes_atomic,
 )
@@ -994,7 +995,7 @@ class AssetService:
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         safe_asset_id = validate_asset_id(asset_id)
 
-        def _delete(conn: sqlite3.Connection) -> tuple[Path, Path]:
+        def _delete(conn: sqlite3.Connection) -> tuple[Path, Path, Path]:
             row = conn.execute(
                 "SELECT storage_name, thumb_name FROM assets WHERE id = ?",
                 (safe_asset_id,),
@@ -1008,6 +1009,7 @@ class AssetService:
 
             asset_path = ctx.resolve_subpath("assets", str(row["storage_name"]))
             thumb_path = ctx.resolve_subpath("thumbs", str(row["thumb_name"]))
+            mm_cache_path = ctx.resolve_subpath("mmCache", multimodal_cache_filename(safe_asset_id))
             now = utc_now_iso()
 
             conn.execute(
@@ -1020,14 +1022,14 @@ class AssetService:
             )
             delete_asset_vectors_sync(conn, [safe_asset_id])
             conn.execute("DELETE FROM assets WHERE id = ?", (safe_asset_id,))
-            return asset_path, thumb_path
+            return asset_path, thumb_path, mm_cache_path
 
-        asset_path, thumb_path = await ctx.run_write(_delete)
+        asset_path, thumb_path, mm_cache_path = await ctx.run_write(_delete)
 
         if game_record.cover_asset_id == safe_asset_id:
             await self._global_db.update_game(safe_game_id, {"cover_asset_id": None})
 
-        await asyncio.to_thread(self._remove_files_sync, [asset_path, thumb_path])
+        await asyncio.to_thread(self._remove_files_sync, [asset_path, thumb_path, mm_cache_path])
         return DeleteResultResponse(deleted=True, id=safe_asset_id)
 
     async def batch_bind_entities(
@@ -1200,6 +1202,9 @@ class AssetService:
                     row = found_map[aid]
                     paths_to_remove.append(ctx.resolve_subpath("assets", str(row["storage_name"])))
                     paths_to_remove.append(ctx.resolve_subpath("thumbs", str(row["thumb_name"])))
+                    paths_to_remove.append(
+                        ctx.resolve_subpath("mmCache", multimodal_cache_filename(aid))
+                    )
 
             return deleted_ids, missing_ids, paths_to_remove
 

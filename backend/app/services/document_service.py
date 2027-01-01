@@ -1249,7 +1249,7 @@ class DocumentService:
         ) -> tuple[str, str, DocumentFormat, str, int]:
             row = conn.execute(
                 """
-                SELECT title, source_filename, source_format, raw_path
+                SELECT title, source_filename, source_format, raw_path, content_sha256
                 FROM documents
                 WHERE id = ?
                 """,
@@ -1299,13 +1299,19 @@ class DocumentService:
                     details={"documentId": safe_doc_id},
                 )
 
+            existing_sha = str(row["content_sha256"] or "").strip()
+            next_sha = existing_sha or hashlib.sha256(raw_file.read_bytes()).hexdigest()
+
             conn.execute(
                 """
                 UPDATE documents
-                SET status = 'pending', error_message = NULL, updated_at = ?
+                SET status = 'pending',
+                    content_sha256 = ?,
+                    error_message = NULL,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (utc_now_iso(), safe_doc_id),
+                (next_sha, utc_now_iso(), safe_doc_id),
             )
             return (
                 str(row["title"]),
@@ -1415,7 +1421,7 @@ class DocumentService:
 
         def _insert(conn: sqlite3.Connection) -> None:
             doc_row = conn.execute(
-                "SELECT id FROM documents WHERE id = ?",
+                "SELECT id, title FROM documents WHERE id = ?",
                 (safe_doc_id,),
             ).fetchone()
             if doc_row is None:
@@ -1424,6 +1430,7 @@ class DocumentService:
                     code="DOCUMENT_NOT_FOUND",
                     details={"gameId": safe_game_id, "docId": safe_doc_id},
                 )
+            doc_title = str(doc_row["title"] or "")
 
             self._verify_entities_exist_sync(
                 conn,
@@ -1494,6 +1501,7 @@ class DocumentService:
                 chunk_id=new_chunk_id,
                 heading_path=payload.headingPath,
                 content=payload.content,
+                document_title=doc_title,
             )
             self._resequence_document_chunks_sync(conn, safe_doc_id)
 
@@ -1604,11 +1612,17 @@ class DocumentService:
                 ),
             )
             if text_changed:
+                d_row = conn.execute(
+                    "SELECT title FROM documents WHERE id = ?",
+                    (doc_id,),
+                ).fetchone()
+                doc_title = str(d_row["title"] or "") if d_row is not None else ""
                 upsert_chunk_fts_sync(
                     conn,
                     chunk_id=safe_chunk_id,
                     heading_path=next_heading,
                     content=next_content,
+                    document_title=doc_title,
                 )
             conn.execute(
                 "UPDATE documents SET updated_at = ? WHERE id = ?",

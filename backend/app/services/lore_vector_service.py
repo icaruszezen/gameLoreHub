@@ -23,7 +23,11 @@ from app.schemas.documents import ChunkEmbeddingStatus
 from app.schemas.games import IndexMismatchReason, IndexStatus
 from app.schemas.settings import EmbeddingProtocol
 from app.services.model_client import ModelClientService, ModelNotConfiguredError
-from app.services.text_segmentation import build_chunk_index_text, segment_text_for_fts
+from app.services.text_segmentation import (
+    build_chunk_index_text,
+    load_game_lexicon_terms_sync,
+    segment_text_for_fts,
+)
 
 logger = logging.getLogger("gamelorehub.lore_vector_service")
 
@@ -75,10 +79,16 @@ def upsert_chunk_fts_sync(
     chunk_id: str,
     heading_path: str,
     content: str,
+    document_title: str = "",
+    lexicon_terms: tuple[str, ...] | None = None,
 ) -> None:
-    """Replace the FTS5 row for a single chunk using jieba.cut_for_search segmentation."""
+    """Replace the FTS5 row for a single chunk using jieba + per-game entity lexicon."""
     conn.execute("DELETE FROM chunks_fts WHERE chunk_id = ?", (chunk_id,))
-    segmented = segment_text_for_fts(build_chunk_index_text(heading_path, content))
+    terms = load_game_lexicon_terms_sync(conn) if lexicon_terms is None else lexicon_terms
+    segmented = segment_text_for_fts(
+        build_chunk_index_text(heading_path, content, document_title=document_title),
+        extra_terms=terms,
+    )
     if segmented:
         conn.execute(
             "INSERT INTO chunks_fts (chunk_id, segmented_text) VALUES (?, ?)",
@@ -88,14 +98,24 @@ def upsert_chunk_fts_sync(
 
 def bulk_insert_chunks_fts_sync(
     conn: sqlite3.Connection,
-    entries: list[tuple[str, str, str]],
+    entries: list[tuple[str, str, str]] | list[tuple[str, str, str, str]],
+    *,
+    lexicon_terms: tuple[str, ...] | None = None,
 ) -> None:
-    """Insert (chunk_id, heading_path, content) tuples into chunks_fts."""
+    """Insert (chunk_id, heading_path, content[, document_title]) tuples into chunks_fts."""
     if not entries:
         return
+    terms = load_game_lexicon_terms_sync(conn) if lexicon_terms is None else lexicon_terms
     rows_to_insert: list[tuple[str, str]] = []
-    for chunk_id, heading_path, content in entries:
-        segmented = segment_text_for_fts(build_chunk_index_text(heading_path, content))
+    for entry in entries:
+        chunk_id = entry[0]
+        heading_path = entry[1]
+        content = entry[2]
+        doc_title = entry[3] if len(entry) >= 4 else ""
+        segmented = segment_text_for_fts(
+            build_chunk_index_text(heading_path, content, document_title=doc_title),
+            extra_terms=terms,
+        )
         if segmented:
             rows_to_insert.append((chunk_id, segmented))
     if rows_to_insert:
@@ -106,16 +126,27 @@ def bulk_insert_chunks_fts_sync(
 
 
 def rebuild_all_chunks_fts_sync(conn: sqlite3.Connection) -> int:
-    """Rebuild the entire chunks_fts index from the chunks table (idempotent & fast)."""
+    """Rebuild the entire chunks_fts index with document titles and per-game entity lexicon."""
     conn.execute("DELETE FROM chunks_fts")
+    lexicon_terms = load_game_lexicon_terms_sync(conn)
     rows = conn.execute(
-        "SELECT id, heading_path, content FROM chunks ORDER BY document_id ASC, seq_index ASC"
+        """
+        SELECT c.id, c.heading_path, c.content, d.title AS document_title
+        FROM chunks c
+        INNER JOIN documents d ON d.id = c.document_id
+        ORDER BY c.document_id ASC, c.seq_index ASC
+        """
     ).fetchall()
     entries = [
-        (str(r["id"]), str(r["heading_path"] or ""), str(r["content"] or ""))
+        (
+            str(r["id"]),
+            str(r["heading_path"] or ""),
+            str(r["content"] or ""),
+            str(r["document_title"] or ""),
+        )
         for r in rows
     ]
-    bulk_insert_chunks_fts_sync(conn, entries)
+    bulk_insert_chunks_fts_sync(conn, entries, lexicon_terms=lexicon_terms)
     return len(entries)
 
 
@@ -303,12 +334,13 @@ def load_chunk_vector_inputs_sync(
     for row in rows:
         heading_path = str(row["heading_path"] or "")
         content = str(row["content"] or "")
-        text = build_chunk_index_text(heading_path, content)
+        doc_title = str(row["document_title"] or "")
+        text = build_chunk_index_text(heading_path, content, document_title=doc_title)
         inputs.append(
             ChunkVectorInput(
                 chunk_id=str(row["id"]),
                 document_id=str(row["document_id"]),
-                document_title=str(row["document_title"] or ""),
+                document_title=doc_title,
                 seq_index=int(row["seq_index"]),
                 heading_path=heading_path,
                 text=text,

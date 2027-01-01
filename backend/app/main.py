@@ -138,6 +138,7 @@ def create_app(
                 yield
         finally:
             await job_manager.shutdown()
+            await model_client_service.aclose()
             await context_manager.close_all()
             await global_db.close()
             logger.info("Shutting down %s", active_settings.app_name)
@@ -174,7 +175,10 @@ def create_app(
             expose_headers=["X-Request-ID", "Mcp-Session-Id"],
         )
 
-    application.add_middleware(RequestContextMiddleware)
+    application.add_middleware(
+        RequestContextMiddleware,
+        access_token=active_settings.access_token,
+    )
     register_exception_handlers(application)
 
     application.include_router(health.router)
@@ -185,7 +189,7 @@ def create_app(
     application.include_router(assets.router)
     application.include_router(jobs.router)
     application.include_router(search.router)
-    mount_mcp_routes(application, mcp_server)
+    mount_mcp_routes(application, mcp_server, settings=active_settings)
     register_spa_routes(application, active_settings.frontend_dist_dir)
 
     return application

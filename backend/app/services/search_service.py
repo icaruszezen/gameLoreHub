@@ -41,11 +41,13 @@ from app.services.asset_vector_service import (
     AssetEntityEmbeddingPart,
     AssetVectorService,
     build_asset_embedding_text,
+    rank_filtered_vectors_exact_sync,
     read_asset_vector_coverage_sync,
 )
 from app.services.image_processing import (
     encode_image_data_uri,
-    prepare_image_for_multimodal,
+    get_or_create_multimodal_jpeg,
+    multimodal_cache_filename,
 )
 from app.services.lore_vector_service import (
     ChunkVectorCoverage,
@@ -70,17 +72,30 @@ from app.services.text_segmentation import (
     build_fts_match_queries,
     extract_search_terms,
     find_matched_terms,
+    load_game_lexicon_terms_sync,
 )
 
 logger = logging.getLogger("gamelorehub.search_service")
 
 RRF_K = 60
 RERANK_CANDIDATE_LIMIT = 20
-ASSET_RERANK_CANDIDATE_LIMIT = 20
-ASSET_RERANK_MAX_CANDIDATES = 30
+ASSET_RERANK_CANDIDATE_LIMIT = 12
+ASSET_RERANK_MAX_CANDIDATES = 16
+LORE_FUSION_MIN_CANDIDATES = 40
 MAX_LORE_CANDIDATES = 120
 MAX_ENTITY_RELATIONS_PREVIEW = 8
 MAX_ENTITY_ASSETS_PREVIEW = 6
+ENTITY_RERANK_PROPAGATION_MIN_SCORE = 0.12
+ENTITY_VECTOR_PROPAGATION_MIN_SCORE = 0.35
+
+
+def _combine_index_status(lore_status: IndexStatus, asset_status: IndexStatus) -> IndexStatus:
+    """Combine lore and asset index status for mode='all' (mismatch > uninitialized > ready)."""
+    if lore_status == "dim_mismatch" or asset_status == "dim_mismatch":
+        return "dim_mismatch"
+    if lore_status == "uninitialized" or asset_status == "uninitialized":
+        return "uninitialized"
+    return "ready"
 
 # Priority ordering for displaying match source badges in entity search results.
 _ENTITY_SOURCE_PRIORITY: dict[EntityMatchSource, int] = {
@@ -370,7 +385,8 @@ class SearchService:
             if request.entityId and request.entityId != UNASSIGNED_ENTITY_FILTER
             else None
         )
-        query_terms = extract_search_terms(request.query)
+        lexicon_terms = await ctx.run_read(load_game_lexicon_terms_sync)
+        query_terms = extract_search_terms(request.query, extra_terms=lexicon_terms)
 
         # Assets-only mode: vector-first with non-silent lexical fallback when Embedding is
         # unconfigured/unindexed/unavailable, while still raising 409 on vector space mismatch.
@@ -521,68 +537,95 @@ class SearchService:
             if entity_filter_spec is None:
                 entity_filter_missing = True
 
-        # 1. Run hybrid Lore RAG (mode == "lore" or mode == "all").
-        lore_outcome = await self._search_lore(
-            ctx=ctx,
-            request=request,
-            raw_models=raw_models,
-            entity_filter=entity_filter_spec,
-            entity_filter_missing=entity_filter_missing,
-        )
-
-        def _read_aux_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
-            cov = read_asset_vector_coverage_sync(
-                conn,
-                global_dim=global_dim,
-                global_model=global_model,
-                global_protocol=global_protocol,
-            )
-            total_assets_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
-            total_entities_cnt = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
-            return cov.indexed_asset_count, total_assets_cnt, total_entities_cnt
-
-        indexed_assets, total_assets, total_entities = await ctx.run_read(_read_aux_counts)
-
-        lore_warning = "；".join(dict.fromkeys(w for w in lore_outcome.warnings if w)) or None
-        asset_warning: str | None = None
-        asset_hits: list[AssetSearchHitResponse] = []
-        used_asset_vector = False
-        used_asset_rerank = False
-        assets_degraded_to_lexical = False
-        embedding_mismatch = lore_outcome.embedding_mismatch
-        mismatch_reason = lore_outcome.coverage.mismatch_reason
-        effective_model = lore_outcome.embedding_model
-        effective_protocol = lore_outcome.coverage.embedding_protocol
-        effective_dim = lore_outcome.embedding_dim
-
-        # 2. Run Visual Asset search in mode == "all" (vector first, multimodal rerank, fallback).
+        # 1 & 2. Run Lore RAG and (in mode == "all") Visual Asset search concurrently!
         if request.mode == "all":
-            asset_outcome = await self._search_assets_with_fallback_ctx(
-                safe_game_id=safe_game_id,
-                game_record=game_record,
-                ctx=ctx,
-                request=request,
-                query_terms=query_terms,
-                raw_models=raw_models,
-                warning_prefix="右栏已",
+            lore_outcome, asset_outcome = await asyncio.gather(
+                self._search_lore(
+                    ctx=ctx,
+                    request=request,
+                    raw_models=raw_models,
+                    lexicon_terms=lexicon_terms,
+                    entity_filter=entity_filter_spec,
+                    entity_filter_missing=entity_filter_missing,
+                ),
+                self._search_assets_with_fallback_ctx(
+                    safe_game_id=safe_game_id,
+                    game_record=game_record,
+                    ctx=ctx,
+                    request=request,
+                    query_terms=query_terms,
+                    raw_models=raw_models,
+                    warning_prefix="右栏已",
+                ),
             )
-            asset_hits = asset_outcome.hits
+            total_entities = await ctx.run_read(
+                lambda conn: int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+            )
             indexed_assets = asset_outcome.indexed_asset_count
             total_assets = asset_outcome.total_asset_count
+            asset_hits = asset_outcome.hits
             used_asset_vector = asset_outcome.used_vector
             used_asset_rerank = asset_outcome.used_rerank
             assets_degraded_to_lexical = asset_outcome.degraded_to_lexical
             asset_warning = asset_outcome.warning
-            if asset_outcome.embedding_mismatch:
-                embedding_mismatch = True
-                if mismatch_reason is None:
-                    mismatch_reason = asset_outcome.mismatch_reason
-            if effective_model is None and asset_outcome.embedding_model:
-                effective_model = asset_outcome.embedding_model
-            if effective_protocol is None and asset_outcome.embedding_protocol:
-                effective_protocol = asset_outcome.embedding_protocol
-            if effective_dim is None and asset_outcome.embedding_dim is not None:
-                effective_dim = asset_outcome.embedding_dim
+            combined_index_status = _combine_index_status(
+                lore_outcome.coverage.index_status,
+                asset_outcome.index_status,
+            )
+            embedding_mismatch = (
+                lore_outcome.embedding_mismatch or asset_outcome.embedding_mismatch
+            )
+            mismatch_reason = (
+                lore_outcome.coverage.mismatch_reason or asset_outcome.mismatch_reason
+            )
+            effective_model = lore_outcome.embedding_model or asset_outcome.embedding_model
+            effective_protocol = (
+                lore_outcome.coverage.embedding_protocol or asset_outcome.embedding_protocol
+            )
+            effective_dim = (
+                lore_outcome.embedding_dim
+                if lore_outcome.embedding_dim is not None
+                else asset_outcome.embedding_dim
+            )
+        else:
+            lore_outcome = await self._search_lore(
+                ctx=ctx,
+                request=request,
+                raw_models=raw_models,
+                lexicon_terms=lexicon_terms,
+                entity_filter=entity_filter_spec,
+                entity_filter_missing=entity_filter_missing,
+            )
+
+            def _read_aux_counts(conn: sqlite3.Connection) -> tuple[int, int, int]:
+                cov = read_asset_vector_coverage_sync(
+                    conn,
+                    global_dim=global_dim,
+                    global_model=global_model,
+                    global_protocol=global_protocol,
+                )
+                total_assets_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+                )
+                total_entities_cnt = int(
+                    conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+                )
+                return cov.indexed_asset_count, total_assets_cnt, total_entities_cnt
+
+            indexed_assets, total_assets, total_entities = await ctx.run_read(_read_aux_counts)
+            asset_warning = None
+            asset_hits = []
+            used_asset_vector = False
+            used_asset_rerank = False
+            assets_degraded_to_lexical = False
+            combined_index_status = lore_outcome.coverage.index_status
+            embedding_mismatch = lore_outcome.embedding_mismatch
+            mismatch_reason = lore_outcome.coverage.mismatch_reason
+            effective_model = lore_outcome.embedding_model
+            effective_protocol = lore_outcome.coverage.embedding_protocol
+            effective_dim = lore_outcome.embedding_dim
+
+        lore_warning = "；".join(dict.fromkeys(w for w in lore_outcome.warnings if w)) or None
 
         # 3. Run Entity + Relation Web search in mode == "all", enriched by lore & asset hits.
         entity_hits: list[EntitySearchHitResponse] = []
@@ -598,6 +641,8 @@ class SearchService:
                     focus_entity_id=focus_entity_id,
                     lore_hits=lore_outcome.hits,
                     asset_hits=asset_hits,
+                    lore_used_rerank=lore_outcome.used_rerank,
+                    assets_used_rerank=used_asset_rerank,
                 )
             )
 
@@ -618,7 +663,7 @@ class SearchService:
                 usedRerank=lore_outcome.used_rerank,
                 usedAssetRerank=used_asset_rerank,
                 embeddingMismatch=embedding_mismatch,
-                indexStatus=lore_outcome.coverage.index_status,
+                indexStatus=combined_index_status,
                 indexMismatchReason=mismatch_reason,
                 embeddingModel=effective_model,
                 embeddingProtocol=effective_protocol,
@@ -672,7 +717,8 @@ class SearchService:
             vlmStatus=vlm_status,
             useRerank=use_rerank,
         )
-        query_terms = extract_search_terms(request.query)
+        lexicon_terms = await ctx.run_read(load_game_lexicon_terms_sync)
+        query_terms = extract_search_terms(request.query, extra_terms=lexicon_terms)
         return await self._search_assets_with_fallback_ctx(
             safe_game_id=safe_game_id,
             game_record=game_record,
@@ -705,14 +751,11 @@ class SearchService:
             if request.useRerank is not None
             else raw_models.rerank.enabled
         )
-        candidate_top_k = (
-            min(
-                ASSET_RERANK_MAX_CANDIDATES,
-                max(ASSET_RERANK_CANDIDATE_LIMIT, request.topK * 2),
-            )
-            if should_rerank_assets
-            else request.topK
+        rerank_pool_limit = min(
+            ASSET_RERANK_MAX_CANDIDATES,
+            max(ASSET_RERANK_CANDIDATE_LIMIT, request.topK + 4),
         )
+        fetch_top_k = max(request.topK, rerank_pool_limit) if should_rerank_assets else request.topK
 
         def _read_asset_state(conn: sqlite3.Connection) -> tuple[Any, int]:
             cov = read_asset_vector_coverage_sync(
@@ -733,7 +776,7 @@ class SearchService:
         effective_protocol = coverage.embedding_protocol
         effective_dim = coverage.embedding_dim
 
-        assets_req = request.model_copy(update={"mode": "assets", "topK": candidate_top_k})
+        assets_req = request.model_copy(update={"mode": "assets", "topK": fetch_top_k})
         asset_hits: list[AssetSearchHitResponse] = []
         used_asset_vector = False
         used_asset_rerank = False
@@ -742,7 +785,12 @@ class SearchService:
         fallback_reason: str | None = None
 
         try:
-            assets_res = await self._asset_vector_service.search(safe_game_id, assets_req)
+            assets_res = await self._asset_vector_service.search(
+                safe_game_id,
+                assets_req,
+                preloaded_coverage=coverage,
+                preloaded_total_assets=total_assets,
+            )
             indexed_assets = assets_res.meta.indexedAssetCount
             total_assets = assets_res.meta.totalAssetCount
             index_status = assets_res.meta.indexStatus
@@ -827,7 +875,7 @@ class SearchService:
                         game_record=game_record,
                         query=request.query,
                         query_terms=query_terms,
-                        top_k=candidate_top_k,
+                        top_k=fetch_top_k,
                         entity_id=request.entityId,
                         asset_role=request.assetRole,
                         tags=request.tags,
@@ -835,9 +883,12 @@ class SearchService:
                     )
                 )
 
-        # Optional multimodal Rerank on Top-20 visual asset candidates (Qwen3-VL-Reranker).
+        # Optional multimodal Rerank on top visual asset candidates (Qwen3-VL-Reranker).
+        # When request.topK exceeds rerank_pool_limit, preserve remaining vector/lexical tail
+        # items so callers asking for topK=48/50 never lose results silently.
         if should_rerank_assets and asset_hits:
-            rerank_pool = asset_hits[: min(len(asset_hits), ASSET_RERANK_MAX_CANDIDATES)]
+            rerank_pool = asset_hits[: min(len(asset_hits), rerank_pool_limit)]
+            unreranked_tail = asset_hits[len(rerank_pool) :]
             try:
                 mm_docs = await self._build_asset_rerank_documents(ctx, rerank_pool)
                 rerank_res = await self._model_client.rerank_multimodal_documents(
@@ -859,7 +910,16 @@ class SearchService:
                         )
                     )
                 if reranked_hits:
-                    asset_hits = reranked_hits[: request.topK]
+                    combined_hits = reranked_hits
+                    if len(combined_hits) < request.topK and unreranked_tail:
+                        seen_ids = {h.asset.id for h in combined_hits}
+                        for tail_hit in unreranked_tail:
+                            if tail_hit.asset.id not in seen_ids:
+                                combined_hits.append(tail_hit)
+                                seen_ids.add(tail_hit.asset.id)
+                                if len(combined_hits) >= request.topK:
+                                    break
+                    asset_hits = combined_hits[: request.topK]
                     used_asset_rerank = True
             except ModelNotConfiguredError as exc:
                 asset_warnings.append(
@@ -907,7 +967,29 @@ class SearchService:
         ctx: GameContext,
         candidates: list[AssetSearchHitResponse],
     ) -> list[MultimodalRerankDocument]:
-        """Encode candidate asset images (<=1024px & <=1MP JPEG) + metadata for Rerank."""
+        """Encode candidate asset images (via mmCache <=1024px JPEG) + full entity aliases."""
+        entity_ids = list(
+            dict.fromkeys(
+                b.entityId
+                for hit in candidates
+                for b in hit.asset.entities
+            )
+        )
+        aliases_by_entity: dict[str, tuple[str, ...]] = {}
+        if entity_ids:
+            def _load_aliases(conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
+                placeholders = ", ".join("?" for _ in entity_ids)
+                rows = conn.execute(
+                    f"SELECT id, aliases_json FROM entities WHERE id IN ({placeholders})",
+                    entity_ids,
+                ).fetchall()
+                return {
+                    str(r["id"]): tuple(_parse_json_str_list(r["aliases_json"]))
+                    for r in rows
+                }
+
+            aliases_by_entity = await ctx.run_read(_load_aliases)
+
         sem = asyncio.Semaphore(8)
 
         async def _encode_one(hit: AssetSearchHitResponse) -> MultimodalRerankDocument:
@@ -915,7 +997,7 @@ class SearchService:
             bindings = [
                 AssetEntityEmbeddingPart(
                     entity_name=b.entity.name,
-                    entity_aliases=(),
+                    entity_aliases=aliases_by_entity.get(b.entityId, ()),
                     entity_type=b.entity.type,
                     asset_role=b.assetRole,
                     note=b.note,
@@ -934,7 +1016,15 @@ class SearchService:
             async with sem:
                 try:
                     asset_path = ctx.resolve_subpath("assets", asset.storageName)
-                    jpeg_bytes = await asyncio.to_thread(prepare_image_for_multimodal, asset_path)
+                    cache_path = ctx.resolve_subpath(
+                        "mmCache",
+                        multimodal_cache_filename(asset.id),
+                    )
+                    jpeg_bytes = await asyncio.to_thread(
+                        get_or_create_multimodal_jpeg,
+                        asset_path,
+                        cache_path,
+                    )
                     data_uri = encode_image_data_uri(jpeg_bytes, mime_type="image/jpeg")
                 except Exception as exc:
                     logger.warning(
@@ -995,6 +1085,7 @@ class SearchService:
         ctx: GameContext,
         request: SearchRequest,
         raw_models: RawModelsConfig,
+        lexicon_terms: tuple[str, ...],
         entity_filter: _EntityFilterSpec | None,
         entity_filter_missing: bool,
     ) -> _LoreSearchOutcome:
@@ -1051,8 +1142,14 @@ class SearchService:
                 warnings=["当前游戏尚无知识切片，请先导入剧情或世界观文档"],
             )
 
-        candidate_k = min(MAX_LORE_CANDIDATES, max(RERANK_CANDIDATE_LIMIT, request.topK * 3))
-        and_query, or_query, query_terms = build_fts_match_queries(request.query)
+        candidate_k = min(
+            MAX_LORE_CANDIDATES,
+            max(LORE_FUSION_MIN_CANDIDATES, request.topK * 4),
+        )
+        and_query, or_query, query_terms = build_fts_match_queries(
+            request.query,
+            extra_terms=lexicon_terms,
+        )
 
         # 1. Chinese FTS5 BM25 keyword recall (always available even without Embedding).
         fts_hits: list[tuple[str, float]] = []
@@ -1118,20 +1215,12 @@ class SearchService:
                     effective_model = coverage.embedding_model or emb_meta.model
                     effective_dim = coverage.embedding_dim or emb_meta.dimension
                     query_blob = sqlite_vec.serialize_float32(query_vec)
-                    has_filters = (
-                        request.category is not None
-                        or request.documentId is not None
-                        or entity_filter is not None
-                    )
-                    knn_limit = (
-                        min(coverage.indexed_chunk_count, MAX_KNN_CANDIDATES)
-                        if has_filters
-                        else min(coverage.indexed_chunk_count, candidate_k)
-                    )
+                    knn_limit = min(coverage.indexed_chunk_count, candidate_k)
                     vec_hits = await ctx.run_read(
                         lambda conn: self._run_vec_recall_sync(
                             conn,
                             query_blob=query_blob,
+                            query_vec=query_vec,
                             knn_limit=knn_limit,
                             category=request.category,
                             document_id=request.documentId,
@@ -1208,7 +1297,12 @@ class SearchService:
                 rrf += 1.0 / float(RRF_K + fts_rank)
                 fts_score = round(raw_bm25_abs, 4)
 
-            display_score = round(min(1.0, rrf / max_possible_rrf), 4)
+            raw_display = min(1.0, rrf / max_possible_rrf)
+            if fts_rank is None and vec_score is not None:
+                # Calibrate vector-only hits by cosine similarity so out-of-domain queries
+                # do not falsely display a flat 0.50 RRF score.
+                raw_display = min(raw_display, vec_score)
+            display_score = round(raw_display, 4)
             fused.append(
                 _FusedChunkCandidate(
                     chunk_id=cid,
@@ -1253,7 +1347,11 @@ class SearchService:
             pool_size = min(len(fused), max(RERANK_CANDIDATE_LIMIT, request.topK))
             rerank_pool = fused[:pool_size]
             rerank_docs = [
-                build_chunk_index_text(item.heading_path, item.content)
+                build_chunk_index_text(
+                    item.heading_path,
+                    item.content,
+                    document_title=item.document_title,
+                )
                 for item in rerank_pool
             ]
             try:
@@ -1414,67 +1512,80 @@ class SearchService:
         conn: sqlite3.Connection,
         *,
         query_blob: bytes,
+        query_vec: list[float],
         knn_limit: int,
         category: str | None,
         document_id: str | None,
         entity_filter: _EntityFilterSpec | None,
         result_limit: int,
     ) -> list[tuple[str, float]]:
-        vec_rows = conn.execute(
-            """
-            SELECT chunk_id, distance
-            FROM chunks_vec
-            WHERE embedding MATCH ? AND k = ?
-            ORDER BY distance ASC
-            """,
-            (query_blob, knn_limit),
-        ).fetchall()
-        if not vec_rows:
-            return []
-
-        ordered = [(str(r["chunk_id"]), float(r["distance"])) for r in vec_rows]
         if category is None and document_id is None and entity_filter is None:
-            return ordered[:result_limit]
+            vec_rows = conn.execute(
+                """
+                SELECT chunk_id, distance
+                FROM chunks_vec
+                WHERE embedding MATCH ? AND k = ?
+                ORDER BY distance ASC
+                """,
+                (query_blob, knn_limit),
+            ).fetchall()
+            return [(str(r["chunk_id"]), float(r["distance"])) for r in vec_rows][:result_limit]
 
-        candidate_ids = [cid for cid, _ in ordered]
-        placeholders = ", ".join("?" for _ in candidate_ids)
-        clauses = [f"c.id IN ({placeholders})"]
-        params: list[Any] = [*candidate_ids]
+        # Pre-filter matching chunk IDs in SQLite and rank via exact cosine similarity so
+        # games with >4096 chunks never suffer silent KNN filter truncation.
+        clauses: list[str] = []
+        params: list[Any] = []
         if category is not None:
             clauses.append("d.category = ?")
             params.append(category)
         if document_id is not None:
             clauses.append("c.document_id = ?")
             params.append(document_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        allowed_rows = conn.execute(
-            f"""
-            SELECT c.id, c.heading_path, c.content, c.linked_entity_ids_json
-            FROM chunks c
-            INNER JOIN documents d ON d.id = c.document_id
-            WHERE {' AND '.join(clauses)}
-            """,
-            params,
-        ).fetchall()
+        if entity_filter is None:
+            rows = conn.execute(
+                f"""
+                SELECT c.id
+                FROM chunks c
+                INNER JOIN documents d ON d.id = c.document_id
+                {where_sql}
+                """,
+                params,
+            ).fetchall()
+            allowed_ids = [str(r["id"]) for r in rows]
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT c.id, c.heading_path, c.content, c.linked_entity_ids_json
+                FROM chunks c
+                INNER JOIN documents d ON d.id = c.document_id
+                {where_sql}
+                """,
+                params,
+            ).fetchall()
+            allowed_ids = [
+                str(r["id"])
+                for r in rows
+                if cls._chunk_matches_entity_filter(
+                    linked_entity_ids=_parse_json_str_list(r["linked_entity_ids_json"]),
+                    heading_path=str(r["heading_path"] or ""),
+                    content=str(r["content"] or ""),
+                    entity_filter=entity_filter,
+                )
+            ]
 
-        allowed: set[str] = set()
-        for row in allowed_rows:
-            if entity_filter is not None and not cls._chunk_matches_entity_filter(
-                linked_entity_ids=_parse_json_str_list(row["linked_entity_ids_json"]),
-                heading_path=str(row["heading_path"] or ""),
-                content=str(row["content"] or ""),
-                entity_filter=entity_filter,
-            ):
-                continue
-            allowed.add(str(row["id"]))
+        if not allowed_ids:
+            return []
 
-        filtered: list[tuple[str, float]] = []
-        for cid, dist in ordered:
-            if cid in allowed:
-                filtered.append((cid, dist))
-                if len(filtered) >= result_limit:
-                    break
-        return filtered
+        return rank_filtered_vectors_exact_sync(
+            conn,
+            table_name="chunks_vec",
+            id_column="chunk_id",
+            allowed_ids=allowed_ids,
+            query_vec=query_vec,
+            limit=result_limit,
+        )
 
     @staticmethod
     def _load_chunk_rows_sync(
@@ -1515,6 +1626,8 @@ class SearchService:
         focus_entity_id: str | None,
         lore_hits: list[LoreSearchHitResponse],
         asset_hits: list[AssetSearchHitResponse],
+        lore_used_rerank: bool = False,
+        assets_used_rerank: bool = False,
     ) -> list[EntitySearchHitResponse]:
         entity_rows = conn.execute(
             """
@@ -1675,10 +1788,26 @@ class SearchService:
 
             if field_scores:
                 acc = _acc(eid)
+                ident_total = 0.0
+                desc_scores: list[float] = []
                 for src, val in field_scores:
-                    acc.raw_score += val
-                    acc.direct_score += val
                     acc.sources.add(src)
+                    if src in ("name", "alias"):
+                        ident_total += val
+                    elif src == "faction":
+                        # Faction alone should not overpower an explicitly named entity.
+                        desc_scores.append(val)
+                    else:
+                        desc_scores.append(val)
+                # Combine descriptive/secondary fields with diminishing returns so repeated
+                # mentions across summary/visual_anchor/extra cannot outrank explicit name hits.
+                desc_total = 0.0
+                if desc_scores:
+                    desc_scores.sort(reverse=True)
+                    desc_total = desc_scores[0] + 0.35 * sum(desc_scores[1:])
+                combined_direct = ident_total + desc_total
+                acc.raw_score += combined_direct
+                acc.direct_score += combined_direct
 
         # Stage B: Relation text matching + 1-hop relation web propagation.
         matched_relation_ids: set[str] = set()
@@ -1735,9 +1864,24 @@ class SearchService:
                 neighbor_acc.sources.add("relation")
 
         # Stage C: Cross-channel linkage in mode="all" (lore hits & visual asset hits).
-        if lore_hits:
+        # Skip irrelevant low-scoring hits so negative/out-of-domain queries never pollute entities.
+        qualifying_lore_hits = [
+            lhit
+            for lhit in lore_hits
+            if (
+                (lore_used_rerank and lhit.score >= ENTITY_RERANK_PROPAGATION_MIN_SCORE)
+                or (
+                    not lore_used_rerank
+                    and (
+                        lhit.ftsRank is not None
+                        or lhit.score >= ENTITY_VECTOR_PROPAGATION_MIN_SCORE
+                    )
+                )
+            )
+        ]
+        if qualifying_lore_hits:
             # Explicit linkedEntityIds from matched lore chunks.
-            for rank_idx, lhit in enumerate(lore_hits):
+            for rank_idx, lhit in enumerate(qualifying_lore_hits):
                 rank_decay = 1.0 / (1.0 + rank_idx * 0.2)
                 for linked_eid in lhit.linkedEntityIds:
                     if linked_eid not in rows_by_id:
@@ -1745,16 +1889,20 @@ class SearchService:
                     if allowed_ids is not None and linked_eid not in allowed_ids:
                         continue
                     acc = _acc(linked_eid)
-                    acc.raw_score += 3.0 * max(0.35, lhit.score) * rank_decay
+                    acc.raw_score += 3.0 * lhit.score * rank_decay
                     acc.sources.add("lore_link")
 
             # Implicit name/alias mentions inside top lore chunks so unlinked docs still link.
             top_lore_texts = [
                 (
-                    max(0.35, lhit.score) / (1.0 + idx * 0.25),
-                    build_chunk_index_text(lhit.headingPath, lhit.content).casefold(),
+                    lhit.score / (1.0 + idx * 0.25),
+                    build_chunk_index_text(
+                        lhit.headingPath,
+                        lhit.content,
+                        document_title=lhit.documentTitle,
+                    ).casefold(),
                 )
-                for idx, lhit in enumerate(lore_hits[:5])
+                for idx, lhit in enumerate(qualifying_lore_hits[:5])
             ]
             for eid, row in rows_by_id.items():
                 if allowed_ids is not None and eid not in allowed_ids:
@@ -1775,8 +1923,19 @@ class SearchService:
                     acc.raw_score += best_mention_boost
                     acc.sources.add("lore_link")
 
-        if asset_hits:
-            for rank_idx, ahit in enumerate(asset_hits):
+        qualifying_asset_hits = [
+            ahit
+            for ahit in asset_hits
+            if (
+                (assets_used_rerank and ahit.score >= ENTITY_RERANK_PROPAGATION_MIN_SCORE)
+                or (
+                    not assets_used_rerank
+                    and ahit.score >= ENTITY_VECTOR_PROPAGATION_MIN_SCORE
+                )
+            )
+        ]
+        if qualifying_asset_hits:
+            for rank_idx, ahit in enumerate(qualifying_asset_hits):
                 rank_decay = 1.0 / (1.0 + rank_idx * 0.2)
                 seen_in_asset: set[str] = set()
                 for binding in ahit.asset.entities:
@@ -1787,7 +1946,7 @@ class SearchService:
                         continue
                     seen_in_asset.add(eid)
                     acc = _acc(eid)
-                    acc.raw_score += 2.6 * max(0.35, ahit.score) * rank_decay
+                    acc.raw_score += 2.6 * ahit.score * rank_decay
                     acc.sources.add("asset_link")
 
         # Stage D: Guarantee focused entity appears when entityId filter is active.
@@ -1948,7 +2107,8 @@ class SearchService:
                 acc.sources,
                 key=lambda s: _ENTITY_SOURCE_PRIORITY.get(s, 99),
             )
-            normalized_score = round(min(1.0, acc.raw_score / 12.0), 4)
+            # Smooth monotonic normalization avoids clamping multiple top entities at 1.0.
+            normalized_score = round(acc.raw_score / (acc.raw_score + 10.0), 4)
 
             hits.append(
                 EntitySearchHitResponse(

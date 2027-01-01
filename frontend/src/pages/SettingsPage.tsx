@@ -191,6 +191,7 @@ interface RerankFormValues {
   baseUrl: string
   apiKey?: string
   model: string
+  concurrency: number
 }
 
 function validateOptionalHttpUrl(_: unknown, rawValue?: string): Promise<void> {
@@ -452,6 +453,7 @@ export function SettingsPage() {
       baseUrl: rerankSettings.baseUrl,
       apiKey: '',
       model: rerankSettings.model,
+      concurrency: rerankSettings.concurrency ?? 2,
     })
   }, [rerankSettings, rerankForm])
 
@@ -597,6 +599,7 @@ export function SettingsPage() {
           protocol: values.protocol ?? 'standard',
           baseUrl: values.baseUrl?.trim() ?? '',
           model: values.model?.trim() ?? '',
+          concurrency: values.concurrency ?? 2,
           ...(apiKey !== undefined ? { apiKey } : {}),
         },
       })
@@ -1301,7 +1304,7 @@ export function SettingsPage() {
               }
             >
               <Paragraph className="glh-prose" style={{ marginTop: 0, marginBottom: 16 }}>
-                启用后，文本混合检索会在 FTS5 + 向量 RRF 融合后的 Top-20 候选切片上追加精排；选择「vLLM 多模态图文重排」时，还会同步对 Top-20 视觉参考素材执行图文精排。
+                启用后，文本混合检索会在 FTS5 + 向量 RRF 融合后的 Top-20 候选切片上追加精排；选择「vLLM 多模态图文重排」时，还会同步对前 12～16 张视觉参考素材执行图文精排（多模态预处理图自动持久化缓存，修改接口域名时不会继承旧密钥）。
               </Paragraph>
 
               <Form form={rerankForm} layout="vertical" requiredMark="optional">
@@ -1338,7 +1341,7 @@ export function SettingsPage() {
                       label="重排协议模式"
                       extra={
                         watchedRerankProtocol === 'vllm_multimodal'
-                          ? '支持剧情文本与 Top-20 图文素材联合精排（自动控图 ≤1024px / 100 万像素，return_documents=false）。'
+                          ? '支持剧情文本与前 12～16 张图文素材联合精排（自动控图 ≤1024px / 100 万像素并持久化缓存，return_documents=false）。'
                           : '标准纯文本重排（仅作用于剧情切片，兼容 Jina / Cohere / SiliconFlow / 百炼）。'
                       }
                     >
@@ -1406,52 +1409,80 @@ export function SettingsPage() {
                   </Col>
                 </Row>
 
-                <Form.Item
-                  name="apiKey"
-                  label="API Key"
-                  extra={
-                    settings?.rerank.hasApiKey ? (
-                      <Space size={12} wrap style={{ marginTop: 4 }}>
-                        <Text type="secondary" style={{ fontSize: 12.5 }}>
-                          当前已保存密钥：
-                          <Text code>{settings.rerank.apiKeyMasked}</Text>
-                          （留空则保持不变）
-                        </Text>
-                        <Checkbox
-                          checked={clearKeyFlags.rerank}
-                          onChange={(e) => {
-                            const checked = e.target.checked
-                            setClearKeyFlags((prev) => ({
-                              ...prev,
-                              rerank: checked,
-                            }))
-                            if (checked) {
-                              rerankForm.setFieldValue('apiKey', '')
-                            }
-                          }}
-                        >
-                          清空已保存密钥
-                        </Checkbox>
-                      </Space>
-                    ) : (
-                      '如使用无需鉴权的本地重排服务可留空。'
-                    )
-                  }
-                >
-                  <Input.Password
-                    placeholder={
-                      settings?.rerank.hasApiKey
-                        ? `已保存：${settings.rerank.apiKeyMasked}（输入新密钥可覆盖）`
-                        : 'sk-...'
-                    }
-                    autoComplete="off"
-                    onChange={(e) => {
-                      if (e.target.value.trim().length > 0 && clearKeyFlags.rerank) {
-                        setClearKeyFlags((prev) => ({ ...prev, rerank: false }))
+                <Row gutter={16}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="apiKey"
+                      label="API Key"
+                      extra={
+                        settings?.rerank.hasApiKey ? (
+                          <Space size={12} wrap style={{ marginTop: 4 }}>
+                            <Text type="secondary" style={{ fontSize: 12.5 }}>
+                              当前已保存密钥：
+                              <Text code>{settings.rerank.apiKeyMasked}</Text>
+                              （同域名留空不变；更换接口域名需重新填写）
+                            </Text>
+                            <Checkbox
+                              checked={clearKeyFlags.rerank}
+                              onChange={(e) => {
+                                const checked = e.target.checked
+                                setClearKeyFlags((prev) => ({
+                                  ...prev,
+                                  rerank: checked,
+                                }))
+                                if (checked) {
+                                  rerankForm.setFieldValue('apiKey', '')
+                                }
+                              }}
+                            >
+                              清空已保存密钥
+                            </Checkbox>
+                          </Space>
+                        ) : (
+                          '如使用无需鉴权的本地重排服务可留空。'
+                        )
                       }
-                    }}
-                  />
-                </Form.Item>
+                    >
+                      <Input.Password
+                        placeholder={
+                          settings?.rerank.hasApiKey
+                            ? `已保存：${settings.rerank.apiKeyMasked}（输入新密钥可覆盖）`
+                            : 'sk-...'
+                        }
+                        autoComplete="off"
+                        onChange={(e) => {
+                          if (e.target.value.trim().length > 0 && clearKeyFlags.rerank) {
+                            setClearKeyFlags((prev) => ({ ...prev, rerank: false }))
+                          }
+                        }}
+                      />
+                    </Form.Item>
+                  </Col>
+
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="concurrency"
+                      label="重排并发上限（1 ~ 16）"
+                      extra="默认 2，高并发检索时按此上限排队保护单卡 vLLM 显存与超时。"
+                      rules={[
+                        { required: true, message: '请设置并发上限' },
+                        {
+                          type: 'number',
+                          min: 1,
+                          max: 16,
+                          message: '并发上限需在 1 ~ 16 之间',
+                        },
+                      ]}
+                    >
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={16}
+                        precision={0}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
 
                 <Space size={10} wrap>
                   <Button

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from app.errors import BadRequestError
 from app.schemas.games import IndexMismatchReason
 from app.schemas.settings import EmbeddingProtocol
 
-KNOWLEDGE_SCHEMA_VERSION = "2"
+logger = logging.getLogger("gamelorehub.knowledge_schema")
+
+KNOWLEDGE_SCHEMA_VERSION = "3"
 MAX_EMBEDDING_DIM = 65536
 DEFAULT_LEGACY_EMBEDDING_PROTOCOL: EmbeddingProtocol = "openai_compatible"
 
@@ -353,10 +358,68 @@ def _table_columns_sync(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {str(row["name"]) for row in rows}
 
 
-def migrate_knowledge_schema_sync(conn: sqlite3.Connection) -> bool:
-    """Idempotently migrate existing v1 knowledge.db files to the latest schema version.
+def _compute_file_sha256_sync(file_path: Path) -> str | None:
+    if not file_path.is_file():
+        return None
+    hasher = hashlib.sha256()
+    try:
+        with open(file_path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError as exc:
+        logger.warning("Failed to backfill SHA-256 for %s: %s", file_path.name, exc)
+        return None
 
-    Returns True if any DDL or metadata upgrade was applied.
+
+def backfill_document_sha256_sync(
+    conn: sqlite3.Connection,
+    raw_docs_dir: Path,
+) -> int:
+    """Backfill empty documents.content_sha256 values from backed-up rawDocs files."""
+    if not raw_docs_dir.is_dir():
+        return 0
+    rows = conn.execute(
+        """
+        SELECT id, raw_path
+        FROM documents
+        WHERE TRIM(content_sha256) = '' AND TRIM(raw_path) != ''
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+
+    base_real = raw_docs_dir.resolve()
+    updated = 0
+    for row in rows:
+        raw_path = str(row["raw_path"] or "").strip()
+        filename = raw_path.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not filename or filename in (".", ".."):
+            continue
+        candidate = (base_real / filename).resolve()
+        if candidate.parent != base_real or not candidate.is_relative_to(base_real):
+            continue
+        digest = _compute_file_sha256_sync(candidate)
+        if digest:
+            conn.execute(
+                "UPDATE documents SET content_sha256 = ? WHERE id = ?",
+                (digest, str(row["id"])),
+            )
+            updated += 1
+    return updated
+
+
+def migrate_knowledge_schema_sync(
+    conn: sqlite3.Connection,
+    *,
+    raw_docs_dir: Path | None = None,
+) -> bool:
+    """Idempotently migrate existing knowledge.db files to the latest schema version.
+
+    Returns True if any DDL, data backfill, or metadata upgrade was applied.
     """
     changed = False
 
@@ -383,6 +446,11 @@ def migrate_knowledge_schema_sync(conn: sqlite3.Connection) -> bool:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_content_sha256 ON documents(content_sha256);"
         )
+        if raw_docs_dir is not None:
+            backfilled = backfill_document_sha256_sync(conn, raw_docs_dir)
+            if backfilled > 0:
+                logger.info("Backfilled content_sha256 for %d legacy documents", backfilled)
+                changed = True
 
     asset_cols = _table_columns_sync(conn, "assets")
     if asset_cols and "vlm_caption_source" not in asset_cols:

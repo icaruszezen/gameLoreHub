@@ -2212,10 +2212,11 @@ class JobManager:
         created_chunk_ids: list[str] = []
         if not skip_doc_write and chunks is not None:
             doc_row = conn.execute(
-                "SELECT folder_path FROM documents WHERE id = ?",
+                "SELECT title, folder_path FROM documents WHERE id = ?",
                 (document_id,),
             ).fetchone()
             if doc_row is not None:
+                doc_title = str(doc_row["title"] or "")
                 old_rows = conn.execute(
                     "SELECT id FROM chunks WHERE document_id = ?",
                     (document_id,),
@@ -2245,7 +2246,7 @@ class JobManager:
                     valid_entity_ids = {str(r["id"]) for r in erows}
 
                 chunk_rows: list[tuple[Any, ...]] = []
-                fts_entries: list[tuple[str, str, str]] = []
+                fts_entries: list[tuple[str, str, str, str]] = []
                 for draft, cand_entities in zip(
                     chunks,
                     per_chunk_candidate_entities,
@@ -2266,7 +2267,7 @@ class JobManager:
                             now,
                         )
                     )
-                    fts_entries.append((cid, draft.heading_path, draft.content))
+                    fts_entries.append((cid, draft.heading_path, draft.content, doc_title))
 
                 conn.executemany(
                     """

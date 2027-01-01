@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     max_assets_per_upload_batch: int = 100
     max_documents_per_upload_batch: int = 100
     asset_thumb_max_edge: int = 400
+    access_token: str = ""
+    mcp_allowed_hosts: list[str] = []
+    mcp_allowed_origins: list[str] = []
     cors_origins: list[str] = [
         "http://127.0.0.1:5173",
         "http://localhost:5173",

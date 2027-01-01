@@ -40,6 +40,7 @@ export interface RerankConfigResponse {
   protocol: RerankProtocol
   baseUrl: string
   model: string
+  concurrency: number
   apiKeyMasked: string
   hasApiKey: boolean
   isConfigured: boolean
@@ -74,6 +75,7 @@ export interface RerankConfigInput {
   baseUrl: string
   apiKey?: string | null
   model: string
+  concurrency?: number
 }
 
 export interface ModelSettingsUpdatePayload {

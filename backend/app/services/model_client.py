@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -27,7 +29,7 @@ logger = logging.getLogger("gamelorehub.model_client")
 
 DEFAULT_EMBEDDING_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 DEFAULT_VLM_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
-DEFAULT_RERANK_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+DEFAULT_RERANK_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
 
 EmbeddingTask = Literal["lore", "assets", "general"]
 RerankTask = Literal["lore", "assets"]
@@ -464,6 +466,49 @@ class ModelClientService:
         self._embedding_timeout = embedding_timeout
         self._vlm_timeout = vlm_timeout
         self._rerank_timeout = rerank_timeout
+        self._shared_client: httpx.AsyncClient | None = None
+        self._client_lock = asyncio.Lock()
+        self._rerank_cond = asyncio.Condition()
+        self._rerank_in_flight = 0
+
+    async def _get_shared_client(self) -> httpx.AsyncClient:
+        """Return a process-wide keep-alive httpx client (with redirects disabled)."""
+        if self._shared_client is not None and not self._shared_client.is_closed:
+            return self._shared_client
+        async with self._client_lock:
+            if self._shared_client is None or self._shared_client.is_closed:
+                self._shared_client = httpx.AsyncClient(
+                    follow_redirects=False,
+                    limits=httpx.Limits(
+                        max_connections=32,
+                        max_keepalive_connections=16,
+                    ),
+                )
+            return self._shared_client
+
+    async def aclose(self) -> None:
+        """Close the shared upstream HTTP connection pool on FastAPI shutdown."""
+        async with self._client_lock:
+            client = self._shared_client
+            self._shared_client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    @asynccontextmanager
+    async def _rerank_slot(self, concurrency: int) -> AsyncIterator[None]:
+        """Serialize burst Rerank calls dynamically up to cfg.concurrency."""
+        limit = max(1, min(16, concurrency))
+        async with self._rerank_cond:
+            while self._rerank_in_flight >= limit:
+                await self._rerank_cond.wait()
+            self._rerank_in_flight += 1
+        try:
+            yield
+        finally:
+            async with self._rerank_cond:
+                if self._rerank_in_flight > 0:
+                    self._rerank_in_flight -= 1
+                self._rerank_cond.notify_all()
 
     async def get_embedding_config(self) -> RawEmbeddingConfig:
         """Return validated Embedding configuration or raise EMBEDDING_NOT_CONFIGURED."""
@@ -544,13 +589,14 @@ class ModelClientService:
             if cfg.protocol == "vllm_multimodal":
                 body["chat_template_kwargs"] = {"instruction": RERANK_INSTRUCTIONS[task]}
 
-        response = await self._post_json(
-            target="rerank",
-            endpoint=endpoint,
-            api_key=cfg.api_key,
-            body=body,
-            timeout=self._rerank_timeout,
-        )
+        async with self._rerank_slot(cfg.concurrency):
+            response = await self._post_json(
+                target="rerank",
+                endpoint=endpoint,
+                api_key=cfg.api_key,
+                body=body,
+                timeout=self._rerank_timeout,
+            )
 
         try:
             payload = response.json()
@@ -617,13 +663,14 @@ class ModelClientService:
             "chat_template_kwargs": {"instruction": RERANK_INSTRUCTIONS[task]},
         }
 
-        response = await self._post_json(
-            target="rerank",
-            endpoint=endpoint,
-            api_key=cfg.api_key,
-            body=body,
-            timeout=self._rerank_timeout,
-        )
+        async with self._rerank_slot(cfg.concurrency):
+            response = await self._post_json(
+                target="rerank",
+                endpoint=endpoint,
+                api_key=cfg.api_key,
+                body=body,
+                timeout=self._rerank_timeout,
+            )
 
         try:
             payload = response.json()
@@ -747,18 +794,8 @@ class ModelClientService:
         concurrency = max(1, min(16, cfg.concurrency))
         semaphore = asyncio.Semaphore(concurrency)
         headers = _build_headers(cfg.api_key)
-        limits = httpx.Limits(
-            max_connections=max(16, concurrency + 4),
-            max_keepalive_connections=max(16, concurrency),
-        )
 
-        async with httpx.AsyncClient(
-            timeout=self._embedding_timeout,
-            transport=self._transport,
-            follow_redirects=True,
-            limits=limits,
-        ) as client:
-
+        async def _dispatch_all(client: httpx.AsyncClient) -> list[list[float]]:
             async def _call_one(body: dict[str, Any]) -> list[float]:
                 async with semaphore:
                     response = await self._post_json_with_client(
@@ -767,6 +804,7 @@ class ModelClientService:
                         endpoint=endpoint,
                         headers=headers,
                         body=body,
+                        timeout=self._embedding_timeout,
                     )
                 try:
                     resp_payload = response.json()
@@ -779,7 +817,23 @@ class ModelClientService:
                 vecs = self._extract_embedding_vectors(resp_payload, expected_count=1)
                 return vecs[0]
 
-            vectors = list(await asyncio.gather(*(_call_one(p) for p in payloads)))
+            return list(await asyncio.gather(*(_call_one(p) for p in payloads)))
+
+        if self._transport is not None:
+            limits = httpx.Limits(
+                max_connections=max(16, concurrency + 4),
+                max_keepalive_connections=max(16, concurrency),
+            )
+            async with httpx.AsyncClient(
+                timeout=self._embedding_timeout,
+                transport=self._transport,
+                follow_redirects=False,
+                limits=limits,
+            ) as client:
+                vectors = await _dispatch_all(client)
+        else:
+            client = await self._get_shared_client()
+            vectors = await _dispatch_all(client)
 
         expected_dim = len(vectors[0])
         for vec in vectors[1:]:
@@ -914,18 +968,29 @@ class ModelClientService:
         timeout: httpx.Timeout,
     ) -> httpx.Response:
         headers = _build_headers(api_key)
-        async with httpx.AsyncClient(
+        if self._transport is not None:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                transport=self._transport,
+                follow_redirects=False,
+            ) as client:
+                return await self._post_json_with_client(
+                    client=client,
+                    target=target,
+                    endpoint=endpoint,
+                    headers=headers,
+                    body=body,
+                    timeout=timeout,
+                )
+        client = await self._get_shared_client()
+        return await self._post_json_with_client(
+            client=client,
+            target=target,
+            endpoint=endpoint,
+            headers=headers,
+            body=body,
             timeout=timeout,
-            transport=self._transport,
-            follow_redirects=True,
-        ) as client:
-            return await self._post_json_with_client(
-                client=client,
-                target=target,
-                endpoint=endpoint,
-                headers=headers,
-                body=body,
-            )
+        )
 
     async def _post_json_with_client(
         self,
@@ -935,9 +1000,13 @@ class ModelClientService:
         endpoint: str,
         headers: dict[str, str],
         body: dict[str, Any],
+        timeout: httpx.Timeout | None = None,
     ) -> httpx.Response:
         try:
-            response = await client.post(endpoint, headers=headers, json=body)
+            post_kwargs: dict[str, Any] = {"headers": headers, "json": body}
+            if timeout is not None:
+                post_kwargs["timeout"] = timeout
+            response = await client.post(endpoint, **post_kwargs)
         except httpx.TimeoutException as exc:
             logger.warning("Model request timeout: target=%s endpoint=%s", target, endpoint)
             raise UpstreamModelError(

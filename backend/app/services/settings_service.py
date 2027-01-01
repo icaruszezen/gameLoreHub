@@ -17,6 +17,7 @@ from app.schemas.settings import (
     RerankProtocol,
     ThemeMode,
     VlmConfigResponse,
+    normalize_url_origin,
 )
 
 MODELS_SETTING_KEY = "models"
@@ -54,6 +55,7 @@ class RawRerankConfig:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    concurrency: int = 2
 
 
 @dataclass(slots=True)
@@ -98,6 +100,7 @@ def _default_models_dict() -> dict[str, Any]:
             "baseUrl": "",
             "apiKey": "",
             "model": "",
+            "concurrency": 2,
         },
     }
 
@@ -153,6 +156,12 @@ class SettingsService:
             if raw_rerank_proto in ("standard", "vllm_multimodal")
             else "standard"
         )
+        raw_rerank_conc = rerank.get("concurrency")
+        rerank_concurrency = (
+            int(raw_rerank_conc)
+            if isinstance(raw_rerank_conc, int) and 1 <= raw_rerank_conc <= 16
+            else 2
+        )
 
         return RawModelsConfig(
             embedding=RawEmbeddingConfig(
@@ -175,6 +184,7 @@ class SettingsService:
                 base_url=str(rerank.get("baseUrl") or ""),
                 api_key=str(rerank.get("apiKey") or ""),
                 model=str(rerank.get("model") or ""),
+                concurrency=rerank_concurrency,
             ),
             updated_at=updated_at,
         )
@@ -184,20 +194,38 @@ class SettingsService:
         raw = await self.get_raw_models_config()
         return self._to_response(raw)
 
+    @staticmethod
+    def _resolve_updated_api_key(
+        *,
+        current_base_url: str,
+        current_api_key: str,
+        next_base_url: str,
+        incoming_api_key: str | None,
+    ) -> str:
+        """Preserve omitted API key ONLY when the endpoint origin stays unchanged."""
+        if incoming_api_key is not None:
+            return incoming_api_key
+        cur_origin = normalize_url_origin(current_base_url)
+        next_origin = normalize_url_origin(next_base_url)
+        if cur_origin is not None and cur_origin == next_origin:
+            return current_api_key
+        return ""
+
     async def update_models_settings(
         self,
         payload: ModelSettingsUpdateRequest,
     ) -> ModelSettingsResponse:
-        """Persist updated model settings while preserving omitted API keys."""
+        """Persist updated model settings while blocking cross-origin API key carryover."""
         stored, _ = await self._global_db.get_setting(MODELS_SETTING_KEY)
         merged = _merge_with_defaults(stored)
 
         if payload.embedding is not None:
             current = merged["embedding"]
-            api_key = (
-                current["apiKey"]
-                if payload.embedding.apiKey is None
-                else payload.embedding.apiKey
+            api_key = self._resolve_updated_api_key(
+                current_base_url=str(current.get("baseUrl") or ""),
+                current_api_key=str(current.get("apiKey") or ""),
+                next_base_url=payload.embedding.baseUrl,
+                incoming_api_key=payload.embedding.apiKey,
             )
             merged["embedding"] = {
                 "protocol": payload.embedding.protocol,
@@ -210,10 +238,11 @@ class SettingsService:
 
         if payload.vlm is not None:
             current = merged["vlm"]
-            api_key = (
-                current["apiKey"]
-                if payload.vlm.apiKey is None
-                else payload.vlm.apiKey
+            api_key = self._resolve_updated_api_key(
+                current_base_url=str(current.get("baseUrl") or ""),
+                current_api_key=str(current.get("apiKey") or ""),
+                next_base_url=payload.vlm.baseUrl,
+                incoming_api_key=payload.vlm.apiKey,
             )
             merged["vlm"] = {
                 "baseUrl": payload.vlm.baseUrl,
@@ -224,10 +253,11 @@ class SettingsService:
 
         if payload.rerank is not None:
             current = merged["rerank"]
-            api_key = (
-                current["apiKey"]
-                if payload.rerank.apiKey is None
-                else payload.rerank.apiKey
+            api_key = self._resolve_updated_api_key(
+                current_base_url=str(current.get("baseUrl") or ""),
+                current_api_key=str(current.get("apiKey") or ""),
+                next_base_url=payload.rerank.baseUrl,
+                incoming_api_key=payload.rerank.apiKey,
             )
             merged["rerank"] = {
                 "enabled": payload.rerank.enabled,
@@ -235,6 +265,7 @@ class SettingsService:
                 "baseUrl": payload.rerank.baseUrl,
                 "apiKey": api_key,
                 "model": payload.rerank.model,
+                "concurrency": payload.rerank.concurrency,
             }
 
         await self._global_db.set_setting(MODELS_SETTING_KEY, merged)
@@ -288,6 +319,7 @@ class SettingsService:
                 protocol=rerank.protocol,
                 baseUrl=rerank.base_url,
                 model=rerank.model,
+                concurrency=rerank.concurrency,
                 apiKeyMasked=mask_api_key(rerank.api_key),
                 hasApiKey=bool(rerank.api_key),
                 isConfigured=bool(rerank.base_url and rerank.model),

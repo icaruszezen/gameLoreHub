@@ -16,6 +16,7 @@ from app.schemas.settings import (
     ModelTestResponse,
     ModelTestTarget,
     RerankProtocol,
+    normalize_url_origin,
 )
 from app.services.model_client import (
     RERANK_INSTRUCTIONS,
@@ -173,12 +174,19 @@ class ModelProbeService:
             dimensions = None
             protocol = raw.rerank.protocol
 
+        stored_base_url = base_url
         override = request.config
         if override is not None:
             if override.baseUrl is not None:
                 base_url = override.baseUrl
             if override.apiKey is not None:
                 api_key = override.apiKey
+            elif override.baseUrl is not None:
+                # Never forward stored plaintext API keys to a different host/port/scheme.
+                if normalize_url_origin(override.baseUrl) != normalize_url_origin(
+                    stored_base_url
+                ):
+                    api_key = ""
             if override.model is not None:
                 model = override.model
             if override.protocol is not None:
@@ -212,7 +220,7 @@ class ModelProbeService:
             async with httpx.AsyncClient(
                 timeout=self._timeout,
                 transport=self._transport,
-                follow_redirects=True,
+                follow_redirects=False,
             ) as client:
                 response = await client.post(endpoint, headers=headers, json=body)
         except httpx.TimeoutException:

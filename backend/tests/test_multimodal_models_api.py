@@ -378,9 +378,14 @@ async def test_multimodal_embedding_indexing_rerank_and_mcp_e2e(tmp_path: Path) 
             assert "\nQuery: 冰霜雪原战斗" in q_text
 
         # Verify asset rerank sent multimodal docs with image_url + return_documents=False.
+        # Lore & asset reranks run concurrently in mode="all", so locate by payload shape.
         new_rrs = rerank_requests[rr_before:]
         assert len(new_rrs) == 2  # lore text rerank + asset multimodal rerank
-        asset_rr = new_rrs[1]
+        multimodal_rrs = [
+            req for req in new_rrs if req["documents"] and isinstance(req["documents"][0], dict)
+        ]
+        assert len(multimodal_rrs) == 1
+        asset_rr = multimodal_rrs[0]
         assert asset_rr["return_documents"] is False
         assert isinstance(asset_rr["documents"][0], dict)
         assert asset_rr["documents"][0]["content"][0]["type"] == "image_url"

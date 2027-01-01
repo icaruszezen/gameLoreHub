@@ -546,6 +546,57 @@ def _merge_short_sibling_sections(
     return merged_out
 
 
+_METADATA_BANNER_LINE_RE = re.compile(
+    r"^\s*(?:\*\*[^*\n]{1,24}\*\*\s*[：:]|[^：:\n]{1,16}[：:]\s*\S+(?:\s*\|\s*.+)?)\s*$"
+)
+
+
+def _is_metadata_banner_only(text: str) -> bool:
+    """Return True if all non-empty lines look like key-value metadata headers (not prose)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines or len(lines) > 4:
+        return False
+    return all(_METADATA_BANNER_LINE_RE.match(ln) is not None for ln in lines)
+
+
+def _merge_leading_short_metadata_section(
+    sections: list[ParsedSection],
+    *,
+    chunk_size: int,
+    min_chunk_size: int,
+) -> list[ParsedSection]:
+    """Fold an ultra-short top-level metadata banner into its immediate child section."""
+    if min_chunk_size <= 0 or len(sections) < 2:
+        return sections
+    first = sections[0]
+    second = sections[1]
+    if not first.mergeable or not second.mergeable:
+        return sections
+    first_text = first.text.strip()
+    second_text = second.text.strip()
+    if not first_text or len(first_text) >= min_chunk_size:
+        return sections
+    if not _is_metadata_banner_only(first_text):
+        return sections
+
+    first_hp = first.heading_path.strip()
+    second_hp = second.heading_path.strip()
+    _, _, first_depth = _split_heading_hierarchy(first_hp)
+    if first_depth != 1 or not second_hp.startswith(f"{first_hp} / "):
+        return sections
+
+    combined = f"{first_text}\n\n{second_text}"
+    if len(combined) > chunk_size:
+        return sections
+
+    merged_second = ParsedSection(
+        heading_path=second.heading_path,
+        text=combined,
+        mergeable=second.mergeable,
+    )
+    return [merged_second, *sections[2:]]
+
+
 def chunk_sections(
     sections: list[ParsedSection],
     *,
@@ -553,11 +604,16 @@ def chunk_sections(
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     min_chunk_size: int = DEFAULT_MIN_CHUNK_SIZE,
 ) -> list[ChunkDraft]:
-    """Chunk parsed sections, merging ultra-short same-parent sibling subsections."""
+    """Chunk parsed sections, merging ultra-short leading metadata and sibling subsections."""
     size, overlap = validate_chunk_params(chunk_size, chunk_overlap)
     effective_min = max(0, min(int(min_chunk_size), size // 2))
-    effective_sections = _merge_short_sibling_sections(
+    folded_sections = _merge_leading_short_metadata_section(
         sections,
+        chunk_size=size,
+        min_chunk_size=effective_min,
+    )
+    effective_sections = _merge_short_sibling_sections(
+        folded_sections,
         chunk_size=size,
         min_chunk_size=effective_min,
     )

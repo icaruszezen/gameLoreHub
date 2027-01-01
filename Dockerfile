@@ -70,6 +70,7 @@ RUN chmod +x /usr/local/bin/gamelore-entrypoint.sh
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX="2" \
     PATH="/app/backend/.venv/bin:${PATH}" \
     PYTHONPATH="/app/backend" \
     GAMELORE_ENV="production" \

@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sqlite3
+import struct
 from dataclasses import dataclass
 
 import sqlite_vec
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - numpy is installed in standard runtime
+    np = None  # type: ignore[assignment]
 
 from app.db.game_context import GameContext, GameContextManager, validate_game_id
 from app.db.global_db import GameRecord, GlobalDatabase
@@ -35,7 +42,8 @@ from app.schemas.search import (
 from app.schemas.settings import EmbeddingProtocol
 from app.services.image_processing import (
     encode_image_data_uri,
-    prepare_image_for_multimodal,
+    get_or_create_multimodal_jpeg,
+    multimodal_cache_filename,
 )
 from app.services.model_client import (
     ASSET_ROLE_ZH_LABELS,
@@ -96,12 +104,95 @@ async def build_asset_multimodal_embedding_item(
     ctx: GameContext,
     item: AssetVectorInput,
 ) -> MultimodalEmbeddingItem:
-    """Load and downscale an asset image into a <=1024px & <=1MP JPEG Data URI + metadata."""
+    """Load/cache an asset image as a <=1024px & <=1MP JPEG Data URI + metadata."""
     asset_path = ctx.resolve_subpath("assets", item.storage_name)
-    jpeg_bytes = await asyncio.to_thread(prepare_image_for_multimodal, asset_path)
+    cache_path = ctx.resolve_subpath("mmCache", multimodal_cache_filename(item.asset_id))
+    jpeg_bytes = await asyncio.to_thread(
+        get_or_create_multimodal_jpeg,
+        asset_path,
+        cache_path,
+    )
     data_uri = encode_image_data_uri(jpeg_bytes, mime_type="image/jpeg")
     cleaned_text = item.text.strip() or None
     return MultimodalEmbeddingItem(text=cleaned_text, image_data_uris=(data_uri,))
+
+
+def rank_filtered_vectors_exact_sync(
+    conn: sqlite3.Connection,
+    *,
+    table_name: str,
+    id_column: str,
+    allowed_ids: list[str],
+    query_vec: list[float],
+    limit: int,
+) -> list[tuple[str, float]]:
+    """Compute exact cosine distances over an arbitrary-sized filtered ID subset (no k=4096 cap)."""
+    if not allowed_ids or limit <= 0 or not query_vec:
+        return []
+    if table_name not in ("chunks_vec", "assets_vec") or id_column not in ("chunk_id", "asset_id"):
+        raise ValueError(f"Unsupported vector table: {table_name}.{id_column}")
+
+    dim = len(query_vec)
+    expected_bytes = dim * 4
+    unique_ids = list(dict.fromkeys(allowed_ids))
+
+    ids_out: list[str] = []
+    blobs_out: list[bytes] = []
+    # Chunk SQL IN-clauses under SQLite's variable limit (999).
+    for start in range(0, len(unique_ids), 800):
+        batch = unique_ids[start : start + 800]
+        placeholders = ", ".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT {id_column}, embedding FROM {table_name} "
+            f"WHERE {id_column} IN ({placeholders})",
+            batch,
+        ).fetchall()
+        for row in rows:
+            blob = bytes(row["embedding"])
+            if len(blob) != expected_bytes:
+                continue
+            ids_out.append(str(row[id_column]))
+            blobs_out.append(blob)
+
+    if not ids_out:
+        return []
+
+    if np is not None:
+        q = np.asarray(query_vec, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm <= 0.0:
+            return []
+        q_unit = q / q_norm
+        mat = np.frombuffer(b"".join(blobs_out), dtype=np.float32).reshape(len(ids_out), dim)
+        norms = np.linalg.norm(mat, axis=1)
+        valid_mask = norms > 0.0
+        if not np.any(valid_mask):
+            return []
+        sims = np.full(len(ids_out), -1.0, dtype=np.float32)
+        sims[valid_mask] = (mat[valid_mask] @ q_unit) / norms[valid_mask]
+        distances = np.clip(1.0 - sims, 0.0, 2.0)
+        k = min(limit, len(ids_out))
+        if k < len(ids_out):
+            top_idx = np.argpartition(distances, k - 1)[:k]
+            top_idx = top_idx[np.argsort(distances[top_idx])]
+        else:
+            top_idx = np.argsort(distances)
+        return [(ids_out[int(i)], float(distances[int(i)])) for i in top_idx]
+
+    q_norm_py = math.sqrt(sum(x * x for x in query_vec))
+    if q_norm_py <= 0.0:
+        return []
+    scored: list[tuple[str, float]] = []
+    unpack_fmt = f"<{dim}f"
+    for item_id, blob in zip(ids_out, blobs_out, strict=True):
+        vec = struct.unpack(unpack_fmt, blob)
+        v_norm = math.sqrt(sum(x * x for x in vec))
+        if v_norm <= 0.0:
+            continue
+        sim = sum(a * b for a, b in zip(query_vec, vec, strict=True)) / (q_norm_py * v_norm)
+        scored.append((item_id, max(0.0, min(2.0, 1.0 - sim))))
+    scored.sort(key=lambda pair: pair[1])
+    return scored[:limit]
 
 
 async def prepare_asset_multimodal_embedding_items(
@@ -364,16 +455,28 @@ def read_asset_vector_coverage_sync(
         ).fetchone()
         indexed_count = int(row["cnt"]) if row is not None else 0
 
-    all_inputs = load_asset_vector_inputs_sync(conn, asset_ids=None)
     is_multimodal_target = (
         global_protocol == "vllm_multimodal"
         or (global_protocol is None and evaluation.effective_game_protocol == "vllm_multimodal")
     )
-    indexable_count = (
-        len(all_inputs)
-        if is_multimodal_target
-        else sum(1 for item in all_inputs if item.text)
-    )
+    if is_multimodal_target:
+        indexable_count = stats.asset_count
+    else:
+        idx_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM assets a
+            WHERE TRIM(a.vlm_caption) != ''
+               OR (TRIM(a.tags_json) != '' AND TRIM(a.tags_json) != '[]')
+               OR EXISTS (
+                   SELECT 1
+                   FROM asset_entities ae
+                   INNER JOIN entities e ON e.id = ae.entity_id
+                   WHERE ae.asset_id = a.id
+               )
+            """
+        ).fetchone()
+        indexable_count = int(idx_row["cnt"]) if idx_row is not None else 0
 
     return AssetVectorCoverage(
         indexed_asset_count=indexed_count,
@@ -684,7 +787,14 @@ class AssetVectorService:
             skippedCount=len(unique_ids) - written,
         )
 
-    async def search(self, game_id: str, request: SearchRequest) -> SearchResponse:
+    async def search(
+        self,
+        game_id: str,
+        request: SearchRequest,
+        *,
+        preloaded_coverage: AssetVectorCoverage | None = None,
+        preloaded_total_assets: int | None = None,
+    ) -> SearchResponse:
         """Execute unified per-game search (implementing mode='assets' semantic search)."""
         safe_game_id, game_record, ctx = await self._resolve_game_context(game_id)
         raw_models = await self._settings_service.get_raw_models_config()
@@ -692,17 +802,21 @@ class AssetVectorService:
         global_model = raw_models.embedding.model.strip() or None
         global_protocol = raw_models.embedding.protocol if global_model else None
 
-        def _read_index_state(conn: sqlite3.Connection) -> tuple[AssetVectorCoverage, int]:
-            cov = read_asset_vector_coverage_sync(
-                conn,
-                global_dim=global_dim,
-                global_model=global_model,
-                global_protocol=global_protocol,
-            )
-            total_assets = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
-            return cov, total_assets
+        if preloaded_coverage is not None and preloaded_total_assets is not None:
+            coverage = preloaded_coverage
+            total_assets = preloaded_total_assets
+        else:
+            def _read_index_state(conn: sqlite3.Connection) -> tuple[AssetVectorCoverage, int]:
+                cov = read_asset_vector_coverage_sync(
+                    conn,
+                    global_dim=global_dim,
+                    global_model=global_model,
+                    global_protocol=global_protocol,
+                )
+                total_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+                return cov, total_cnt
 
-        coverage, total_assets = await ctx.run_read(_read_index_state)
+            coverage, total_assets = await ctx.run_read(_read_index_state)
 
         # Modes reserved for P2 (lore) / P3 (entities) gracefully return empty lists for now.
         if request.mode in ("lore", "entities"):
@@ -810,46 +924,113 @@ class AssetVectorService:
         required_tags_lower = {t.casefold() for t in request.tags}
 
         def _knn_and_filter(conn: sqlite3.Connection) -> list[AssetSearchHitResponse]:
-            vec_rows = conn.execute(
-                """
-                SELECT asset_id, distance
-                FROM assets_vec
-                WHERE embedding MATCH ? AND k = ?
-                ORDER BY distance ASC
-                """,
-                (query_blob, knn_limit),
-            ).fetchall()
-            if not vec_rows:
-                return []
+            if has_filters:
+                # Pre-filter matching assets in SQLite, then run exact cosine ranking over the
+                # filtered subset so large galleries never truncate at k=4096.
+                clauses: list[str] = []
+                params: list[object] = []
+                if request.vlmStatus is not None:
+                    clauses.append("vlm_status = ?")
+                    params.append(request.vlmStatus)
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                all_rows = conn.execute(
+                    f"""
+                    SELECT
+                        id, original_name, storage_name, thumb_name, mime_type,
+                        file_size, width, height, sha256, tags_json,
+                        vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                        created_at, updated_at
+                    FROM assets
+                    {where_sql}
+                    """,
+                    params,
+                ).fetchall()
+                if not all_rows:
+                    return []
 
-            ordered_distances: list[tuple[str, float]] = [
-                (str(r["asset_id"]), float(r["distance"])) for r in vec_rows
-            ]
-            candidate_ids = [aid for aid, _ in ordered_distances]
-            placeholders = ", ".join("?" for _ in candidate_ids)
-            asset_rows = conn.execute(
-                f"""
-                SELECT
-                    id, original_name, storage_name, thumb_name, mime_type,
-                    file_size, width, height, sha256, tags_json,
-                    vlm_caption, vlm_caption_source, vlm_status, vlm_error,
-                    created_at, updated_at
-                FROM assets
-                WHERE id IN ({placeholders})
-                """,
-                candidate_ids,
-            ).fetchall()
-            rows_by_id = {str(r["id"]): r for r in asset_rows}
-            present_ids = [aid for aid in candidate_ids if aid in rows_by_id]
-            if not present_ids:
-                return []
+                candidate_rows_map: dict[str, sqlite3.Row] = {}
+                for row in all_rows:
+                    if required_tags_lower:
+                        row_tags = _parse_json_str_list(row["tags_json"])
+                        if not required_tags_lower.issubset({t.casefold() for t in row_tags}):
+                            continue
+                    candidate_rows_map[str(row["id"])] = row
+                if not candidate_rows_map:
+                    return []
 
-            bindings_map = self._load_bindings_map_sync(
-                conn,
-                game_id=safe_game_id,
-                asset_ids=present_ids,
-            )
-            cover_map = self._load_cover_map_sync(conn, present_ids)
+                prelim_ids = list(candidate_rows_map.keys())
+                bindings_map = self._load_bindings_map_sync(
+                    conn,
+                    game_id=safe_game_id,
+                    asset_ids=prelim_ids,
+                )
+                allowed_ids = [
+                    aid
+                    for aid in prelim_ids
+                    if self._matches_entity_role_filters(
+                        bindings_map.get(aid, []),
+                        entity_id=request.entityId,
+                        asset_role=request.assetRole,
+                    )
+                ]
+                if not allowed_ids:
+                    return []
+
+                ordered_distances = rank_filtered_vectors_exact_sync(
+                    conn,
+                    table_name="assets_vec",
+                    id_column="asset_id",
+                    allowed_ids=allowed_ids,
+                    query_vec=query_vec,
+                    limit=request.topK,
+                )
+                if not ordered_distances:
+                    return []
+
+                present_ids = [aid for aid, _ in ordered_distances]
+                rows_by_id = candidate_rows_map
+                cover_map = self._load_cover_map_sync(conn, present_ids)
+            else:
+                vec_rows = conn.execute(
+                    """
+                    SELECT asset_id, distance
+                    FROM assets_vec
+                    WHERE embedding MATCH ? AND k = ?
+                    ORDER BY distance ASC
+                    """,
+                    (query_blob, knn_limit),
+                ).fetchall()
+                if not vec_rows:
+                    return []
+
+                ordered_distances = [
+                    (str(r["asset_id"]), float(r["distance"])) for r in vec_rows
+                ]
+                candidate_ids = [aid for aid, _ in ordered_distances]
+                placeholders = ", ".join("?" for _ in candidate_ids)
+                asset_rows = conn.execute(
+                    f"""
+                    SELECT
+                        id, original_name, storage_name, thumb_name, mime_type,
+                        file_size, width, height, sha256, tags_json,
+                        vlm_caption, vlm_caption_source, vlm_status, vlm_error,
+                        created_at, updated_at
+                    FROM assets
+                    WHERE id IN ({placeholders})
+                    """,
+                    candidate_ids,
+                ).fetchall()
+                rows_by_id = {str(r["id"]): r for r in asset_rows}
+                present_ids = [aid for aid in candidate_ids if aid in rows_by_id]
+                if not present_ids:
+                    return []
+
+                bindings_map = self._load_bindings_map_sync(
+                    conn,
+                    game_id=safe_game_id,
+                    asset_ids=present_ids,
+                )
+                cover_map = self._load_cover_map_sync(conn, present_ids)
 
             hits: list[AssetSearchHitResponse] = []
             for aid, distance in ordered_distances:

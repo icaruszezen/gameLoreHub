@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +42,7 @@ GAME_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
-GameSubdir = Literal["assets", "thumbs", "rawDocs"]
+GameSubdir = Literal["assets", "thumbs", "rawDocs", "mmCache"]
 CancelHook = Callable[[], Awaitable[None] | None]
 
 WAL_AUTO_CHECKPOINT_BYTES = 8 * 1024 * 1024
@@ -68,12 +69,14 @@ class GamePaths:
     assets_dir: Path
     thumbs_dir: Path
     raw_docs_dir: Path
+    mm_cache_dir: Path
 
     def subdir(self, name: GameSubdir) -> Path:
         mapping: dict[GameSubdir, Path] = {
             "assets": self.assets_dir,
             "thumbs": self.thumbs_dir,
             "rawDocs": self.raw_docs_dir,
+            "mmCache": self.mm_cache_dir,
         }
         return mapping[name]
 
@@ -85,6 +88,7 @@ class GameContext:
         self.game_id = game_id
         self.paths = paths
         self._write_lock = asyncio.Lock()
+        self._write_conn_thread_lock = threading.Lock()
         self._write_conn: sqlite3.Connection | None = None
         self._active_reads = 0
         self._all_reads_done = asyncio.Event()
@@ -185,16 +189,19 @@ class GameContext:
                     code="GAME_STORAGE_NOT_FOUND",
                     details={"gameId": self.game_id},
                 )
-            # Shield the worker-thread SQLite transaction so cancelling the caller coroutine
-            # never releases _write_lock while a transaction is still running on a thread.
+            # Shield the worker-thread SQLite transaction so repeated cancellations of the
+            # caller coroutine never release _write_lock while the thread still uses _write_conn.
             work = asyncio.ensure_future(asyncio.to_thread(self._execute_write_sync, fn))
             try:
                 result = await asyncio.shield(work)
             except asyncio.CancelledError:
-                try:
-                    await work
-                except Exception:
-                    pass
+                while not work.done():
+                    try:
+                        await asyncio.shield(work)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
                 raise
             self._writes_since_checkpoint += 1
             if self._should_auto_checkpoint():
@@ -218,18 +225,19 @@ class GameContext:
         self,
         mode: WalCheckpointMode,
     ) -> tuple[int, int, int]:
-        if self._write_conn is None:
-            return 0, 0, 0
-        try:
-            return checkpoint_wal_sync(self._write_conn, mode=mode)
-        except sqlite3.Error as exc:
-            logger.debug(
-                "Ignoring WAL checkpoint(%s) error for game %s: %s",
-                mode,
-                self.game_id,
-                exc,
-            )
-            return 1, 0, 0
+        with self._write_conn_thread_lock:
+            if self._write_conn is None:
+                return 0, 0, 0
+            try:
+                return checkpoint_wal_sync(self._write_conn, mode=mode)
+            except sqlite3.Error as exc:
+                logger.debug(
+                    "Ignoring WAL checkpoint(%s) error for game %s: %s",
+                    mode,
+                    self.game_id,
+                    exc,
+                )
+                return 1, 0, 0
 
     async def checkpoint_wal(self, *, mode: WalCheckpointMode = "TRUNCATE") -> tuple[int, int, int]:
         """Flush WAL frames back into knowledge.db after bulk writes without blocking readers."""
@@ -256,9 +264,16 @@ class GameContext:
                 return
 
             def _migrate_sync() -> bool:
-                if self._write_conn is None:
-                    self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
-                return run_in_transaction(self._write_conn, migrate_knowledge_schema_sync)
+                with self._write_conn_thread_lock:
+                    if self._write_conn is None:
+                        self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
+                    return run_in_transaction(
+                        self._write_conn,
+                        lambda conn: migrate_knowledge_schema_sync(
+                            conn,
+                            raw_docs_dir=self.paths.raw_docs_dir,
+                        ),
+                    )
 
             upgraded = await asyncio.to_thread(_migrate_sync)
             self._migrated = True
@@ -266,9 +281,16 @@ class GameContext:
                 logger.info("Upgraded knowledge.db schema for game %s", self.game_id)
 
     def _execute_write_sync(self, fn: Callable[[sqlite3.Connection], T]) -> T:
-        if self._write_conn is None:
-            self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
-        return run_in_transaction(self._write_conn, fn)
+        with self._write_conn_thread_lock:
+            if self._closed:
+                raise NotFoundError(
+                    "游戏项目上下文已关闭或已被删除",
+                    code="GAME_CONTEXT_CLOSED",
+                    details={"gameId": self.game_id},
+                )
+            if self._write_conn is None:
+                self._write_conn = open_sqlite_connection(self.paths.db_path, load_vec=True)
+            return run_in_transaction(self._write_conn, fn)
 
     async def initialize_schema(
         self,
@@ -355,6 +377,13 @@ class GameContext:
         """Read entity/document/chunk/asset counts and vector index metadata."""
         return await self.run_read(read_knowledge_stats_sync)
 
+    def _close_write_conn_sync(self) -> None:
+        with self._write_conn_thread_lock:
+            conn = self._write_conn
+            self._write_conn = None
+            if conn is not None:
+                close_sqlite_connection(conn, checkpoint_wal=True)
+
     async def close(self) -> None:
         """Cancel hooks, drain active operations, and release all SQLite file handles."""
         if self._closed and self._write_conn is None and self._active_reads == 0:
@@ -377,10 +406,7 @@ class GameContext:
 
         async with self._write_lock:
             await self._all_reads_done.wait()
-            conn = self._write_conn
-            self._write_conn = None
-            if conn is not None:
-                await asyncio.to_thread(close_sqlite_connection, conn, checkpoint_wal=True)
+            await asyncio.to_thread(self._close_write_conn_sync)
 
 
 class GameContextManager:
@@ -436,6 +462,7 @@ class GameContextManager:
             assets_dir=resolved_game_dir / "assets",
             thumbs_dir=resolved_game_dir / "thumbs",
             raw_docs_dir=resolved_game_dir / "rawDocs",
+            mm_cache_dir=resolved_game_dir / "mmCache",
         )
 
     def storage_exists(self, game_id: str) -> bool:
